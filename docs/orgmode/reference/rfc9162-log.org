@@ -10,25 +10,25 @@ Full rustdoc: [[file:../api/rfc9162_log/index.html][rfc9162-log crate docs]].
 
 | Item | Role |
 |------+------|
-| [[file:../api/rfc9162_log/store/struct.Store.html][=Store=]] | =open=, =open_split=, =open_trusting= |
-| [[file:../api/rfc9162_log/trait.AuthenticatedLog.html][=AuthenticatedLog=]] | =append=, =find=, =range=, =seal=, =compact=, =recover= |
-| [[file:../api/rfc9162_log/struct.RunManifest.html][=RunManifest=]] | Entry range, key bounds, run hash, manifest index |
-| [[file:../api/rfc9162_log/struct.Located.html][=Located=]] | Inclusion path of the entry and (when sealed) its run manifest |
-| [[file:../api/rfc9162_log/struct.Inclusion.html][=Inclusion=]] | Index, tree size, sibling hashes |
-| [[file:../api/rfc9162_log/struct.Compaction.html][=Compaction=]] | Replaced manifest indices and newly written manifest index |
-| [[file:../api/rfc9162_log/struct.Recovery.html][=Recovery=]] | Checkpoint size, replayed entries, quarantined paths, consistency path |
-| [[file:../api/rfc9162_log/enum.Error.html][=Error=]] | Tampered bytes, store I/O, tree, or tile-store error |
-| [[file:../api/rfc9162_log/store/constant.MANIFEST_MAGIC.html][=store::MANIFEST_MAGIC=]] | =rfc9162-log/manifest/v2\n= |
-| [[file:../api/rfc9162_log/store/constant.RUN_MAGIC_V3.html][=store::RUN_MAGIC_V3=]] | =rfc9162-log/run/v3\n= (written by current writers) |
+| [[file:../api/rfc9162_log/store/struct.Store.html][Store]] | =open=, =open_split=, =open_trusting= |
+| [[file:../api/rfc9162_log/trait.AuthenticatedLog.html][AuthenticatedLog]] | =append=, =find=, =range=, =seal=, =compact=, =recover= |
+| [[file:../api/rfc9162_log/struct.RunManifest.html][RunManifest]] | Entry range, key bounds, run hash, manifest index |
+| [[file:../api/rfc9162_log/struct.Located.html][Located]] | Inclusion path of the entry and (when sealed) its run manifest |
+| [[file:../api/rfc9162_log/struct.Inclusion.html][Inclusion]] | Index, tree size, sibling hashes |
+| [[file:../api/rfc9162_log/struct.Compaction.html][Compaction]] | Replaced manifest indices and newly written manifest index |
+| [[file:../api/rfc9162_log/struct.Recovery.html][Recovery]] | Checkpoint size, replayed entries, quarantined paths, consistency path |
+| [[file:../api/rfc9162_log/enum.Error.html][Error]] | Tampered bytes, store I/O, tree, or tile-store error |
+| [[file:../api/rfc9162_log/store/constant.MANIFEST_MAGIC.html][store::MANIFEST_MAGIC]] | =rfc9162-log/manifest/v2\n= |
+| [[file:../api/rfc9162_log/store/constant.RUN_MAGIC_V3.html][store::RUN_MAGIC_V3]] | =rfc9162-log/run/v3\n= (written by current writers) |
 
 ** The sidecar API
 
 | Item | Role |
 |------+------|
-| [[file:../api/rfc9162_log/sidecar/struct.Sidecar.html][=Sidecar=]] | =put=, =delete=, =history=, =under=, =diff=, =tree_at=, =sync_dir=, =snapshot=, =include_checkpoint=, =compact= |
-| [[file:../api/rfc9162_log/sidecar/struct.Change.html][=Change=]] | JSON entry: =sidecar=, =op=, =path=, and operation fields |
-| [[file:../api/rfc9162_log/sidecar/enum.Op.html][=Op=]] | =put=, =delete=, =checkpoint= |
-| [[file:../api/rfc9162_log/sidecar/struct.Found.html][=Found=]] | Matched change, index, and =Located= proof |
-| [[file:../api/rfc9162_log/sidecar/struct.Synced.html][=Synced=]] | Paths added, changed, deleted, and unchanged by =sync_dir= |
+| [[file:../api/rfc9162_log/sidecar/struct.Sidecar.html][Sidecar]] | =put=, =delete=, =history=, =under=, =diff=, =tree_at=, =sync_dir=, =snapshot=, =include_checkpoint=, =compact= |
+| [[file:../api/rfc9162_log/sidecar/struct.Change.html][Change]] | JSON entry: =sidecar=, =op=, =path=, and operation fields |
+| [[file:../api/rfc9162_log/sidecar/enum.Op.html][Op]] | =put=, =delete=, =checkpoint= |
+| [[file:../api/rfc9162_log/sidecar/struct.Found.html][Found]] | Matched change, index, and =Located= proof |
+| [[file:../api/rfc9162_log/sidecar/struct.Synced.html][Synced]] | Paths added, changed, deleted, and unchanged by =sync_dir= |
 
 See [[file:sidecar.org][rfc9162-sidecar]] for the CLI binary, [[file:../howto/rfc9162-log.org][rfc9162-log how-to]] for examples, and [[file:../explanation/runs.org][Runs and recovery]] for the storage format.
