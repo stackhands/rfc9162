@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Regenerates the transcripts included by the book. Run from anywhere.
+# Regenerates the transcripts included by the Org manual. Run from anywhere.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-out=$root/docs/src/output
+out=$root/docs/output
 mkdir -p "$out"
 
 cargo build --locked -p rfc9162-docs-examples -p rfc9162-log --bins

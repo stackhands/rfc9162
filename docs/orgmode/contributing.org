@@ -1,0 +1,29 @@
+#+TITLE: Contributing
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Contributing
+
+** Local checks
+
+CI runs these checks under the Rust toolchain pinned in =rust-toolchain.toml=:
+
+#+begin_src bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo publish --dry-run -p rfc9162
+#+end_src
+
+** Changelog fragments
+
+Do not edit =CHANGELOG.md= directly in a pull request.
+Add a fragment under =changelog.d/= named =<PR-number>.<type>.md= (or =+<branch>.<type>.md= before a PR exists), where =<type>= is one of =feature=, =bugfix=, =doc=, =removal=, or =misc=.
+Write one Markdown bullet body without a leading dash.
+=towncrier build --version X.Y.Z= collects fragments into =CHANGELOG.md= at release time.
+
+** Version pinning and releases
+
+The workspace version lives once under =[workspace.package]= in =Cargo.toml=.
+After changing it, synchronize the =[workspace.dependencies]= pin with =cog -r @cogfiles.txt= (from =cogapp=), run =towncrier build --version X.Y.Z=, commit the manifest, lockfile, and changelog, and tag =vX.Y.Z=.
+The three crates publish together in dependency order: =rfc9162=, =rfc9162-tiles=, and =rfc9162-log=.

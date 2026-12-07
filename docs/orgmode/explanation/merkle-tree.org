@@ -1,0 +1,55 @@
+#+TITLE: The Merkle tree
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* The Merkle tree
+
+RFC 9162 section 2.1 defines one tree over a sequence of leaf hashes.
+The crates follow that definition.
+A tree of seven leaves shows the rule that matters: the split is the largest power of two strictly below the width, and a leftover leaf sits beside a subtree.
+
+#+CAPTION: Merkle tree of seven leaves splitting at 4, then 2.
+#+ATTR_RST: :alt Merkle tree of seven leaves
+[[file:figures/merkle-7.svg]]
+
+Seven leaves split at 4.
+The left subtree is a complete tree of four.
+The right subtree has three leaves, so it splits at 2: a pair, and leaf 6 beside that pair.
+Leaf 6 sits one level higher than leaves 4 and 5 because it has no sibling at the bottom.
+
+** Hashes
+
+A leaf hash is =SHA-256(0x00 || entry)= ([[file:../reference/rfc9162.org][=leaf_hash=]]).
+An interior hash is =SHA-256(0x01 || left || right)= ([[file:../reference/rfc9162.org][=node_hash=]]).
+The prefix byte ensures leaf hashes and interior node hashes belong to disjoint domains.
+
+| Width | Root |
+|-------+------|
+| =0= | SHA-256 of the empty input |
+| =1= | the leaf hash itself |
+| =n > 1= | =node_hash= of the left split root and the right split root |
+
+The empty root is =e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855=.
+The leaf hash of an empty entry is =6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d=, and a one-leaf tree of that entry has the same root.
+Both values are checked by =docs/examples/tests/shape.rs=.
+The eight RFC 6962 published roots, which RFC 9162 retains, are checked in =crates/rfc9162/tests/rfc6962_vectors.rs=.
+
+** The three-record tree
+
+[[file:../tutorials/getting-started.org][Getting started]] hashes =alpha=, =beta=, and =gamma=.
+Width 3 splits at 2, so the root is the node hash of =node(alpha, beta)= and =leaf(gamma)=.
+
+#+CAPTION: Tree of alpha, beta, and gamma.
+#+ATTR_RST: :alt Tree of alpha, beta and gamma
+[[file:figures/tree-3.svg]]
+
+The root at size 3 is =385da30f3917282c8939dff851957e519ab1846b1351a14c0adb3b11632742aa=.
+Adding =delta= forms a complete tree of four, with root =42fc54eeb6352f90cc81fdd5791292cca3974a168208b395b06a76240b24884d=.
+
+[[file:../reference/rfc9162.org][=Head=]] carries that pair (size and lowercase hexadecimal root), and =Head::material= joins a domain, the size, and the root with tabs.
+The tile crate publishes the same size and root as a [[file:checkpoints.org][checkpoint]] with the root in standard base64.
+
+** Where the proofs attach
+
+An [[file:inclusion.org][inclusion proof]] lists the sibling subtrees from one leaf up to the root.
+A [[file:consistency.org][consistency proof]] lists the nodes that recompute both an earlier root and a later root when the later tree appends entries to the earlier one.

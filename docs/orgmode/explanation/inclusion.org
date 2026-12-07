@@ -1,0 +1,34 @@
+#+TITLE: Inclusion proofs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Inclusion proofs
+
+An inclusion proof for index =i= in a tree of size =n= is the list of sibling subtree roots from that leaf to the root, innermost first.
+=inclusion_proof= builds it from a leaf slice, and =verify_inclusion= folds a leaf, index, size, and path back to compare against the published lowercase hexadecimal root ([[file:../reference/rfc9162.org][rfc9162 reference]]).
+
+The fold follows RFC 9162 section 2.1.3.
+At each step, the current index and last index on the level choose the side: a right-hand node or the last node on the level takes its sibling from the left; any other node takes its sibling from the right.
+A path shorter or longer than the walk returns =false=, as does any altered leaf, index, or root (demonstrated in [[file:../howto/rfc9162.org][the rfc9162 how-to]]).
+
+** Leaf 1 in a tree of seven
+
+#+CAPTION: Inclusion proof for leaf 1 in a seven-leaf tree.
+#+ATTR_RST: :alt Inclusion of leaf 1
+[[file:figures/inclusion-7.svg]]
+
+The proof for leaf 1 carries three hashes in order:
+
+1. leaf 0, the sibling under =[0, 2)=;
+2. the root of =[2, 4)=;
+3. the root of =[4, 7)=.
+
+=docs/examples/tests/shape.rs= computes those three hashes with =root= over the same ranges and verifies equality against =inclusion_proof=.
+
+** Beta in the three-record tree
+
+In the [[file:../tutorials/getting-started.org][getting started]] tree, =beta= sits at index 1 of three leaves.
+Its proof is =[leaf(alpha), leaf(gamma)]=.
+The program prints =steps 2= for =alpha= and =beta=, and =steps 1= for =gamma= (whose only sibling is =node(alpha, beta)=).
+
+The [[file:../tutorials/build-a-log.org][tutorial]] reads the same path back from stored tiles via =Reader::inclusion= and verifies byte-for-byte equality with =inclusion_proof=.

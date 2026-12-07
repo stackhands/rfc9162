@@ -1,0 +1,44 @@
+#+TITLE: Tiles, bundles, and packs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Tiles, bundles, and packs
+
+=rfc9162-tiles= stores the [[file:merkle-tree.org][Merkle tree]] in the [[https://c2sp.org/tlog-tiles][C2SP tlog-tiles]] layout.
+Any standard tlog-tiles client can read the hash tiles and entry bundles; the index sidecars and manifest are additive paths that tile-only readers skip.
+
+** Paths
+
+#+begin_src text
+tile/<L>/<N>[.p/<W>]      hash tiles
+tile/entries/<N>[.p/<W>]  entry bundles
+tile/index/<N>            key sidecar of sealed bundle N
+manifest                  JSON rows for sealed bundles
+checkpoint                signed note
+.state/treeState          size and root, written last
+.state/treeState.lock     writer lock
+.state/publish.lock       held while a checkpoint is published
+.state/torn-<utc>/        files found past treeState on open
+#+end_src
+
+=<N>= encodes tile indices in 3-digit groups with every group except the last prefixed by =x= (for example, =1234067= becomes =x001/x234/067=).
+A full hash tile holds 256 hashes; a partial tile of width =W= (1 to 255) carries the suffix =.p/<W>=.
+Entry bundles store big-endian =u16= lengths followed by entry bytes (entries longer than 65,535 bytes are refused).
+
+A tree of 70,000 entries yields 273 full level-0 tiles, a partial of width 112, one full level-1 tile, a partial of width 17, and a partial level-2 tile of width 1 (verified in =docs/examples/tests/shape.rs= via =Layout=).
+
+** Write order and crash quarantine
+
+Every write uses a temporary file, =fsync=, and atomic rename in strict order: entry bundles, hash tiles, sealed-bundle sidecars, manifest, and finally =.state/treeState=.
+Any reader observing =treeState= sees consistent tiles.
+On open, a writer quarantines files left past =treeState= into =.state/torn-<utc>/= and reports them through =Writer::quarantined=.
+=Writer= holds =.state/treeState.lock= (storing its PID) until drop; crashed locks can be cleared by the caller or via =PackStore::break_lock=.
+
+** Keys and single-file packs
+
+Every entry receives the identity key =SHA-256(entry)= plus any keys returned by the caller's key function.
+Sealed bundles write =tile/index/<N>= (a 10-bits-per-key split-block Bloom filter plus sorted =(key, offset)= pairs) and record the sidecar SHA-256 in =manifest=.
+
+=PackStore= packs all paths into one append-only file with per-record SHA-256 trailers (so torn tails are ignored) and DEFLATE compression when smaller.
+=compact= rewrites the pack with one record per live path and atomically renames it into place without altering tree hashes or proofs.
+See [[file:../howto/rfc9162-tiles.org][the rfc9162-tiles how-to]] for concrete directory and pack recipes.

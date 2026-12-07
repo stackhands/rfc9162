@@ -1,0 +1,37 @@
+#+TITLE: rfc9162-tiles
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162-tiles
+
+Full rustdoc: [[file:../api/rfc9162_tiles/index.html][rfc9162-tiles crate docs]].
+
+** Stores and the log
+
+| Item | Role |
+|------+------|
+| [[file:../api/rfc9162_tiles/store/trait.TileStore.html][=TileStore=]] | =get=, =put=, =create_new=, =delete=, =rename=, =list= |
+| [[file:../api/rfc9162_tiles/store/struct.PosixStore.html][=PosixStore=]] | Directory store; atomic writes via temp file, =fsync=, rename |
+| [[file:../api/rfc9162_tiles/store/struct.MemoryStore.html][=MemoryStore=]] | In-process store; clones share the underlying map |
+| [[file:../api/rfc9162_tiles/pack/struct.PackStore.html][=PackStore=]] | Single append-only file (=open=, =open_shared=, =open_read=, =compact=, =break_lock=) |
+| [[file:../api/rfc9162_tiles/log/struct.Writer.html][=Writer=]] | Locked writer appending entries and publishing checkpoints |
+| [[file:../api/rfc9162_tiles/log/struct.Reader.html][=Reader=]] | Reads entries, proofs, and keys at a fixed tree size |
+| [[file:../api/rfc9162_tiles/log/struct.TreeState.html][=TreeState=]] | Size and root stored at =.state/treeState= |
+| [[file:../api/rfc9162_tiles/layout/struct.Layout.html][=Layout=]] | Tile widths for a tree size |
+| [[file:../api/rfc9162_tiles/error/enum.Error.html][=Error=]] | I/O, corrupt bytes, format, lock, entry length, range, signature |
+
+Helpers: [[file:../api/rfc9162_tiles/index/fn.no_keys.html][=index::no_keys=]] adds no extra keys; [[file:../api/rfc9162_tiles/index/fn.identity.html][=index::identity=]] computes =SHA-256(entry)=.
+
+** Checkpoints
+
+| Item | Role |
+|------+------|
+| [[file:../api/rfc9162_tiles/checkpoint/struct.Checkpoint.html][=Checkpoint=]] | Origin, size, root, extensions |
+| [[file:../api/rfc9162_tiles/checkpoint/struct.Note.html][=Note=]] | Checkpoint body plus signature lines |
+| [[file:../api/rfc9162_tiles/checkpoint/struct.Signer.html][=Signer=]] | Ed25519 log key (=from_pem= reads PKCS#8 PEM) |
+| [[file:../api/rfc9162_tiles/checkpoint/struct.Verifier.html][=Verifier=]] | Public key and =name+id+base64= verifier line |
+| [[file:../api/rfc9162_tiles/checkpoint/fn.verify.html][=checkpoint::verify=]] | Checks log signatures against trusted keys |
+| [[file:../api/rfc9162_tiles/checkpoint/struct.Cosigner.html][=Cosigner=]] | Witness signing key |
+| [[file:../api/rfc9162_tiles/checkpoint/fn.verify_cosignatures.html][=verify_cosignatures=]] | Checks =cosignature/v1= witness lines |
+
+See [[file:../howto/rfc9162-tiles.org][rfc9162-tiles how-to]], [[file:../explanation/tiles.org][Tiles, bundles, and packs]], and [[file:../explanation/checkpoints.org][Checkpoints and cosignatures]].

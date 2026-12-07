@@ -1,0 +1,41 @@
+#+TITLE: Consistency proofs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Consistency proofs
+
+A consistency proof shows that a tree of =old= leaves with =old_root= is a prefix of a tree of =new= leaves with =new_root=.
+=consistency_proof= builds the node list from the newer leaf slice, and =verify_consistency= recomputes both roots from that list ([[file:../reference/rfc9162.org][rfc9162 reference]]).
+Passing =old == 0= or =old > new= returns =None= from the builder and =false= from the verifier.
+Equal sizes verify when the path is empty and the two roots match.
+
+The nodes follow RFC 9162 section 2.1.4.
+When =old= is a power of two, the old tree is a complete left subtree, so the proof omits its root and the verifier starts directly from =old_root=.
+Otherwise, the first node in the proof seeds the old-root recomputation.
+
+** From size 4 to size 7
+
+Four is a power of two, so the old tree is =[0, 4)= and the proof is one node: the root of =[4, 7)=.
+
+#+CAPTION: Consistency proof from size 4 to size 7.
+#+ATTR_RST: :alt Consistency from size 4 to size 7
+[[file:figures/consistency-7.svg]]
+
+The verifier hashes that single node to the right of the size-4 root and obtains the size-7 root.
+
+** From size 5 to size 7
+
+Five lies between powers of two, so the proof carries four nodes:
+
+1. leaf 4;
+2. leaf 5;
+3. leaf 6;
+4. the root of =[0, 4)=.
+
+=docs/examples/tests/shape.rs= checks both the 4-to-7 and 5-to-7 proofs against =consistency_proof=.
+
+** From size 3 to size 4
+
+In [[file:../tutorials/getting-started.org][getting started]], extending =alpha, beta, gamma= with =delta= produces a three-node consistency proof: =leaf(gamma)=, =leaf(delta)=, and =node(alpha, beta)=.
+Swapping the old and new sizes returns =false= ([[file:../howto/rfc9162.org][rfc9162 how-to]]).
+A tile reader builds the identical list with =Reader::consistency= ([[file:../tutorials/build-a-log.org][build-a-log tutorial]]).

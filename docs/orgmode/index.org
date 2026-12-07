@@ -1,0 +1,137 @@
+#+TITLE: rfc9162
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162
+
+#+begin_export rst
+.. raw:: html
+
+   <div class="sh-hero">
+     <div class="sh-hero-brand">
+       <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
+       <div>
+         <p class="sh-hero-name">rfc9162</p>
+         <p class="sh-hero-sub">v0.11.0 · Append-only RFC 9162 Merkle logs, C2SP tlog-tiles, and signed checkpoints</p>
+       </div>
+     </div>
+     <p class="sh-hero-tagline">Three Rust crates and the <code>rfc9162-sidecar</code> binary for tamper-evident, append-only software provenance logs on plain directories or single pack files -- with zero external server daemon.</p>
+     <div class="sh-hero-pills">
+       <span>Rust >= 1.85</span>
+       <span>RFC 9162 Merkle trees</span>
+       <span>C2SP tlog-tiles</span>
+       <span>Ed25519 signed notes</span>
+       <span>Offline inclusion &amp; consistency proofs</span>
+     </div>
+     <p class="sh-hero-flow">rfc9162 (hashes + proofs)  ->  rfc9162-tiles (Posix / Pack + Ed25519 checkpoint)  ->  rfc9162-log + sidecar</p>
+   </div>
+#+end_export
+
+rfc9162 provides three version-locked Rust crates (=0.11.0=) and the =rfc9162-sidecar= CLI for append-only Merkle logs hashed according to [[https://www.rfc-editor.org/rfc/rfc9162][RFC 9162]] (Certificate Transparency Version 2.0).
+A signed tree head binds a signer to one size and one root; any reader can verify inclusion of an individual record and append-only consistency between two heads offline.
+
+#+begin_src bash
+cargo add rfc9162@0.11.0 rfc9162-tiles@0.11.0 rfc9162-log@0.11.0
+cargo install rfc9162-log --version 0.11.0 --locked    # installs rfc9162-sidecar
+#+end_src
+
+** Why rfc9162 over flat logs, Git history, and centralized transparency servers
+
+In an HPC software stack, sites need to answer "what exact easyconfig, patch, source checksum, and build invocation produced this module, and did anyone rewrite history after publication?" without running a public cloud transparency database on an air-gapped cluster.
+
+| Need | Flat logs / JSONL files | Git repository alone | Centralized transparency server (Trillian / Rekor) | ~rfc9162~ |
+|------+-------------------------+----------------------+----------------------------------------------------+-----------|
+| Tamper-evident append-only history | Truncating or editing old lines leaves no mathematical trace | Rewriting or force-pushing a branch changes history without a small consistency proof | Strong, but requires running a database and HTTP service | Logarithmic consistency proofs between Ed25519-signed checkpoints |
+| Offline verification on compute nodes | No cryptographic proof | Requires cloning full object history | Requires network access to the transparency service | =verify= and =verify-proof= check compact JSON proofs offline against a verifier line |
+| Storage on shared POSIX filesystems | Unindexed; slow history queries | High inode count from loose objects | Separate relational/object infrastructure | C2SP =tlog-tiles= directory or single append-only =PackStore= file (=compact= keeps 1 record per live path) |
+| Index integrity | External index can lie by omission | No authenticated secondary key index | Server-side query trust | =rfc9162-log= logs every run manifest inside the Merkle tree so the checkpoint covers the index itself |
+
+Read [[file:explanation/vs-other-logs.org][Why rfc9162 for HPC software provenance]] for when flat logs or Git are enough and how ~eb-stack~, ~eb-staged-rebuild~, and ~eb-pipeline~ use ~rfc9162~.
+
+** Choose where to start
+
+| Need | Read |
+|------+------|
+| Hash three records and verify inclusion and consistency in 5 minutes | [[file:tutorials/getting-started.org][Getting started]] |
+| Store tiles on disk, sign an Ed25519 checkpoint, and build an indexed log | [[file:tutorials/build-a-log.org][Build a log and verify the proofs]] |
+| Install the crates and =rfc9162-sidecar= on Linux, macOS, or Windows | [[file:howto/install.org][Installation]] |
+| Look up recipes per crate (=rfc9162=, =rfc9162-tiles=, =rfc9162-log= / sidecar) | [[file:howto/index.org][How-to guides]] |
+| Understand Merkle splits, proof walks, tlog-tiles, runs, and checkpoints | [[file:explanation/index.org][Explanation]] |
+| Look up every crate API, =rfc9162-sidecar= flag, and rustdoc page | [[file:reference/index.org][Reference]] |
+
+** Documentation map
+
+These pages follow Diátaxis: tutorials for learning, how-to guides for specific tasks, explanation for concepts and trade-offs, and reference for exact commands and Rust APIs.
+
+#+begin_export rst
+.. grid:: 1 1 2 2
+   :gutter: 2
+
+   .. grid-item-card:: Tutorials
+      :link: tutorials/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Learn by doing.** Hash records in memory with ``rfc9162``, then store tiles, sign a checkpoint, and prove lookups with ``rfc9162-log``.
+
+   .. grid-item-card:: How-to guides
+      :link: howto/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Solve one task.** Installation across platforms plus crate-by-crate recipes for trees, packs, cosignatures, compaction, recovery, and ``rfc9162-sidecar``.
+
+   .. grid-item-card:: Explanation
+      :link: explanation/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Understand the model.** Compare against flat logs, Git, and transparency servers; inspect tree shapes, proofs, tile layouts, runs, and checkpoints.
+
+   .. grid-item-card:: Reference
+      :link: reference/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Look up exact contracts.** Crate item maps, full generated rustdoc under ``api/``, and the ``rfc9162-sidecar`` command specification.
+#+end_export
+
+** How rfc9162 fits in stackhands
+
+- [[https://eb-stack.rgoswami.me/][eb-stack]] stores its build and publication ledger (=eb-stack ledger append=, =backfill=, =anchor=, =move=, =project=) on ~rfc9162~'s tiled Merkle log.
+- [[site:eb-staged-rebuild:index][eb-staged-rebuild]] records live directory swaps, retirements, and rollbacks into that ledger via =--ledger-config=.
+- [[site:eb-pipeline:index][eb-pipeline]] invokes =rfc9162-sidecar= to attest build plan inputs and links the =rfc9162= crate directly so =eb-pipeline verify= checks inclusion proofs in-process.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] shows how provenance closes the full ~stackhands~ lifecycle.
+
+#+begin_export rst
+.. toctree::
+   :hidden:
+   :caption: Tutorials
+
+   tutorials/index
+
+.. toctree::
+   :hidden:
+   :caption: How-to guides
+
+   howto/index
+
+.. toctree::
+   :hidden:
+   :caption: Explanation
+
+   explanation/index
+
+.. toctree::
+   :hidden:
+   :caption: Reference
+
+   reference/index
+
+.. toctree::
+   :hidden:
+   :caption: Project
+
+   contributing
+   changelog
+#+end_export

@@ -1,0 +1,60 @@
+#+TITLE: rfc9162
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162
+
+=rfc9162= hashes a tree of 32-byte leaves.
+Record bytes go through [[file:../reference/rfc9162.org][=leaf_hash=]], and the root and proofs are pure functions of the leaf slice.
+
+** Hash records and inspect Head::material
+
+The [[file:../tutorials/getting-started.org][Getting started]] program hashes =alpha=, =beta=, and =gamma= and produces:
+
+#+begin_export rst
+.. literalinclude:: ../../output/getting_started.txt
+   :language: text
+#+end_export
+
+=Head::material("example.org/log")= joins the domain, size =3=, and lowercase hex root with tabs and no trailing newline.
+
+** Reject tampered proofs and malformed hex
+
+=verify_inclusion= rejects altered leaves, wrong indices, truncated paths, or mismatched roots.
+=verify_consistency= returns =false= when sizes are swapped.
+=from_hex= accepts exactly 64 lowercase hexadecimal digits and rejects uppercase input.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_tree.rs
+   :language: rust
+   :start-after: // ANCHOR: inclusion
+   :end-before: // ANCHOR_END: inclusion
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_tree.rs
+   :language: rust
+   :start-after: // ANCHOR: consistency
+   :end-before: // ANCHOR_END: consistency
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_tree.rs
+   :language: rust
+   :start-after: // ANCHOR: hex
+   :end-before: // ANCHOR_END: hex
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_tree.txt
+   :language: text
+#+end_export
+
+** Empty log
+
+The root of an empty slice is SHA-256 of the empty input (=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855=).
+=inclusion_proof= on an empty slice returns =None=.
+The leaf hash of an empty entry is =6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d=, and all eight RFC 6962 published roots are checked in =crates/rfc9162/tests/rfc6962_vectors.rs=.
+
+Next: [[file:rfc9162-tiles.org][rfc9162-tiles]] for persistent storage and checkpoints.
