@@ -11,11 +11,14 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: The tag is the crate version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -27,11 +30,11 @@ jobs:
             echo "Cargo.toml says $crate and the tag says $TAG" >&2
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       # crates.io hands a token to this workflow only once the repository is
       # configured for Trusted Publishing there; until then the step is
       # allowed to fail and the crates go out from a maintainer's machine.
-      - uses: rust-lang/crates-io-auth-action@v1.0.5
+      - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
         id: auth
         continue-on-error: true
       # rfc9162-tiles requires rfc9162 at this version and rfc9162-log
