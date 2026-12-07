@@ -12,5 +12,5 @@ rfc9162.workspace = true
 rfc9162-tiles.workspace = true
 rfc9162-log = { path = "../../crates/rfc9162-log" }
 ed25519-dalek.workspace = true
-pkcs8 = { version = "0.10", features = ["pem"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
 tempfile.workspace = true
