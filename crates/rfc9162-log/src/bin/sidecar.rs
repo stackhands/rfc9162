@@ -291,7 +291,9 @@ fn run(args: &Args) -> Result<(), String> {
             .ok();
         }
         Command::Snapshot { key, origin } => {
-            let signing = SigningKey::read_pkcs8_pem_file(key)
+            let pem = std::fs::read_to_string(key)
+                .map_err(|e| format!("read signing key {}: {e}", key.display()))?;
+            let signing = SigningKey::from_pkcs8_pem(&pem)
                 .map_err(|e| format!("read signing key {}: {e}", key.display()))?;
             let signer = Signer::new(origin, signing).map_err(|e| format!("signer: {e}"))?;
             let note = sidecar
