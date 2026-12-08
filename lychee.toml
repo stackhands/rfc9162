@@ -19,7 +19,7 @@ exclude = [
   # This site: every page names its published URL as canonical, and a new
   # page is not published until this build deploys. check_site.py checks the
   # site's own links.
-  '^https://stackhands\.github\.io/eb\-pipeline/',
+  '^https://stackhands\.github\.io/rfc9162/',
   # Source links name the commit being built, which a pull request build
   # may not have pushed anywhere yet; check_site.py checks the pages.
   '^https://github\.com/stackhands/[^/]+/(blob|edit|tree)/',
