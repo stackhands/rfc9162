@@ -1,0 +1,72 @@
+#+TITLE: Installation
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Installation
+
+All three crates require Rust 1.85 or newer (=rust-version = "1.85"= in the workspace manifest; =rust-toolchain.toml= pins 1.97.1 for repository development).
+The published crates release together at version =0.11.0=; always pin the same version of =rfc9162=, =rfc9162-tiles=, and =rfc9162-log=.
+
+** Add the crates and sidecar binary
+
+#+begin_src bash
+cargo add rfc9162@0.11.0
+cargo add rfc9162-tiles@0.11.0
+cargo add rfc9162-log@0.11.0
+
+# Install the rfc9162-sidecar CLI binary
+cargo install rfc9162-log --version 0.11.0 --locked
+#+end_src
+
+Running =rfc9162-sidecar= with no arguments exits with status 2 and prints usage without creating a pack:
+
+#+begin_src text
+rfc9162-sidecar: a command is needed
+usage: rfc9162-sidecar COMMAND --dir DIR [...]; commands: init sync snapshot history tree diff blob include verify prove verify-proof
+#+end_src
+
+** Platform prerequisites
+
+*** Linux
+
+Install rustup and verify the toolchain:
+
+#+begin_src bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+rustc --version
+cargo --version
+#+end_src
+
+*** macOS
+
+Install the Xcode command-line tools for the system linker before installing rustup:
+
+#+begin_src bash
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+#+end_src
+
+*** Windows
+
+Install rustup via =winget= (or =rustup-init.exe= from [[https://rustup.rs][rustup.rs]]), open a new terminal, and run the =cargo add= / =cargo install= commands above.
+=cargo install= places =rfc9162-sidecar.exe= under =%USERPROFILE%\.cargo\bin=.
+
+** Build from a checkout
+
+#+begin_src bash
+git clone https://github.com/stackhands/rfc9162.git
+cd rfc9162
+cargo test --locked --workspace
+cargo run -q -p rfc9162-log --bin rfc9162-sidecar -- init --dir demo
+#+end_src
+
+To build this documentation site including rustdoc under =docs/build/html/api/=:
+
+#+begin_src bash
+pixi run -e docs docbld
+# or via the standalone script (builds rustdoc + Sphinx HTML into docs/build/html)
+scripts/build-docs.sh
+#+end_src
+
+Continue with [[file:../tutorials/getting-started.org][Getting started]].

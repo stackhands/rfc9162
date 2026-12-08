@@ -1,0 +1,43 @@
+#+TITLE: Checkpoints and cosignatures
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Checkpoints and cosignatures
+
+A signed tree head binds a log origin to one tree size and one root under an Ed25519 signature.
+=rfc9162::Head::material= formats the domain, size, and hexadecimal root separated by tabs.
+=rfc9162-tiles= publishes a [[https://c2sp.org/tlog-checkpoint][C2SP checkpoint]] inside a [[https://c2sp.org/signed-note][C2SP signed note]].
+
+** Checkpoint body and signed note
+
+Three newline-terminated lines form the checkpoint body:
+
+#+begin_src text
+<origin>
+<decimal size>
+<standard base64 of the 32-byte root>
+#+end_src
+
+Any extra non-empty lines are extensions.
+The origin (such as =example.org/log=) names the signing key.
+A signed note follows the body with a blank line and one signature line per signer beginning with =U+2014= (em dash) + space, the signer name, and =base64(4-byte key id || 64-byte Ed25519 signature)=.
+For a log key (type byte =0x01=), the key id is the first four bytes of =SHA-256(name || 0x0A || 0x01 || public key)=.
+
+=Signer::verifier= prints the trust line readers pass to =Reader::open_checkpoint= or =rfc9162-sidecar --trusted=:
+
+#+begin_src text
+<name>+<8 hex digits of key id>+<base64(0x01 || public key)>
+#+end_src
+
+=Writer::checkpoint= holds =.state/publish.lock= and refuses to sign a size smaller than an already-published checkpoint.
+
+** Witness cosignatures
+
+A witness signs a =cosignature/v1= line (type byte =0x04=) covering =cosignature/v1=, =time <unix seconds>=, and the checkpoint body.
+=Cosigner::cosign= appends the line, and =verify_cosignatures= verifies witness lines against trusted witness keys (shown in [[file:../howto/rfc9162-tiles.org][the rfc9162-tiles how-to]]).
+
+** What a checkpoint covers
+
+In =rfc9162-tiles=, a checkpoint covers the entries and hash tree at that size.
+In =rfc9162-log=, run manifests are logged as entries, so the checkpoint also authenticates the index.
+When a parent sidecar runs =include=, its next checkpoint covers the child log's signed head as an entry.

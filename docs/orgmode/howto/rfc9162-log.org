@@ -1,0 +1,115 @@
+#+TITLE: rfc9162-log
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162-log
+
+=rfc9162-log= adds authenticated sorted-run indexing on top of =rfc9162-tiles=, plus [[file:../reference/rfc9162-log.org][=Sidecar=]] and the [[file:../reference/sidecar.org][=rfc9162-sidecar=]] binary for tracking directories.
+
+** Seal a run and query keys or ranges
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_log.rs
+   :language: rust
+   :start-after: // ANCHOR: seal
+   :end-before: // ANCHOR_END: seal
+   :dedent:
+#+end_export
+
+=seal= covers entries 0 and 1 and appends the manifest at index 2.
+=find= returns =Located= values carrying proofs for both the entry and its run manifest; =range= iterates sorted keys inclusively.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_log.rs
+   :language: rust
+   :start-after: // ANCHOR: find
+   :end-before: // ANCHOR_END: find
+   :dedent:
+#+end_export
+
+** Compact, recover, and split logs
+
+=compact= merges live runs and logs a new manifest while retaining older manifests in the log.
+=open_trusting= + =recover= checks consistency from an external trusted checkpoint.
+=open_split= places entries and run manifests in two separate stores.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_log.rs
+   :language: rust
+   :start-after: // ANCHOR: compact
+   :end-before: // ANCHOR_END: compact
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_log.rs
+   :language: rust
+   :start-after: // ANCHOR: recover
+   :end-before: // ANCHOR_END: recover
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_log.rs
+   :language: rust
+   :start-after: // ANCHOR: split
+   :end-before: // ANCHOR_END: split
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_log.txt
+   :language: text
+#+end_export
+
+** Record a directory with Sidecar
+
+=Sidecar::put= stores content-addressed bytes under =blob/<sha256>= and appends a JSON change entry.
+=sync_dir= diffs a directory tree against the log; =include_checkpoint= nests a child log's signed checkpoint under a path.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_sidecar.rs
+   :language: rust
+   :start-after: // ANCHOR: put
+   :end-before: // ANCHOR_END: put
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_sidecar.rs
+   :language: rust
+   :start-after: // ANCHOR: sync
+   :end-before: // ANCHOR_END: sync
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_sidecar.rs
+   :language: rust
+   :start-after: // ANCHOR: include
+   :end-before: // ANCHOR_END: include
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_sidecar.txt
+   :language: text
+#+end_export
+
+** Run rfc9162-sidecar from a shell
+
+=rfc9162-sidecar= stores its single-file pack at =DIR/.sidecar/pack=.
+Install with =cargo install rfc9162-log --version 0.11.0 --locked= or run from a checkout:
+
+#+begin_src bash
+cargo run -q -p rfc9162-log --bin rfc9162-sidecar -- init --dir demo
+#+end_src
+
+Full shell transcript covering =init=, =sync=, =snapshot=, =history=, =tree=, =diff=, =blob=, =include=, =verify=, =prove=, and =verify-proof=:
+
+#+begin_export rst
+.. literalinclude:: ../../output/sidecar.txt
+   :language: text
+#+end_export
+
+- =verify --trusted KEYLINE [--path REL_PATH]= checks the signed checkpoint and optional inclusion proof offline.
+- =prove --path REL_PATH [--index N]= writes a self-contained JSON proof object carrying the checkpoint note, entry bytes, inclusion path, and blob hash so it continues verifying even after later snapshots replace =pack/checkpoint=.
+- =verify-proof --proof FILE --trusted KEYLINE [--blob-file FILE]= verifies that standalone proof object without opening any log directory.
+
+See [[file:../reference/sidecar.org][rfc9162-sidecar reference]] for every subcommand and exit code.

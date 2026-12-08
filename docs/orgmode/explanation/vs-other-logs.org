@@ -1,0 +1,48 @@
+#+TITLE: Why rfc9162 for HPC software provenance
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Why rfc9162 for HPC software provenance
+
+Every EasyBuild or EESSI site already has build logs and Git repositories of easyconfigs.
+Neither gives an operator or auditor a compact, offline-verifiable proof that a published software tree came from an exact sequence of inputs and that no prior publication record was altered or removed.
+
+** When plain logs or Git are enough
+
+Use plain append logs or Git commits alone when:
+
+- only one operator inspects build history on a personal workstation;
+- no external consumer, funding body, or site audit requires cryptographic non-equivocation between earlier and later stack states;
+- you never need an offline proof object for a single installation without shipping the whole repository.
+
+** Where flat logs, Git, and hosted transparency servers fall short on clusters
+
+| Requirement | Flat log files | Git history | Hosted transparency server (Trillian / Rekor) | ~rfc9162~ |
+|-------------+----------------+-------------+-----------------------------------------------+-----------|
+| Detect silent history edits | Requires hashing the entire log every check | Force-push or rebase can rewrite branches; verifying requires full commit graph | Enforced via Merkle consistency proofs | Enforced via RFC 9162 inclusion and consistency proofs over signed checkpoints |
+| Air-gapped or HPC login-node operation | Works offline | Works offline | Needs running SQL/object store and network daemon | Zero daemon; reads and writes a POSIX directory or one =PackStore= file |
+| Inode footprint on shared filesystems | Small | Loose objects multiply inodes rapidly | External database | =PackStore= keeps the entire tiled log in a single append-only file |
+| Authenticated secondary lookups | Unindexed linear scan | Linear =git log= search | Trust server query index | =rfc9162-log= appends sorted-run manifests into the tree so the signed checkpoint covers the index |
+| Portable per-artifact proof | Not possible | Not possible without full history | Online lookup or bundle | =rfc9162-sidecar prove= emits one self-contained JSON proof checked offline by =verify-proof= |
+
+** Role inside stackhands
+
+Three ~stackhands~ tools rely on ~rfc9162~ directly:
+
+1. [[https://eb-stack.rgoswami.me/][eb-stack]] uses ~rfc9162~ to implement =eb-stack ledger= (=append=, =backfill=, =anchor=, =move=, =project=).
+2. [[site:eb-staged-rebuild:index][eb-staged-rebuild]] appends every live directory swap, retirement, and rollback to that ledger when =--ledger-config= is passed.
+3. [[site:eb-pipeline:index][eb-pipeline]] calls =rfc9162-sidecar= to attest build-list inputs before building and links =rfc9162= directly so =eb-pipeline verify= verifies inclusion proofs offline.
+
+** Specifications implemented
+
+- [[https://www.rfc-editor.org/rfc/rfc9162][RFC 9162]] (Certificate Transparency Version 2.0, section 2.1; tested against the RFC 6962 published root vectors).
+- [[https://c2sp.org/tlog-tiles][C2SP tlog-tiles]] (tile and entry-bundle layout).
+- [[https://c2sp.org/tlog-checkpoint][C2SP tlog-checkpoint]] (checkpoint body).
+- [[https://c2sp.org/signed-note][C2SP signed-note]] (signature envelope and verifier lines).
+- [[https://c2sp.org/tlog-cosignature][C2SP tlog-cosignature]] (witness cosignature lines).
+
+** See also
+
+- [[file:../tutorials/getting-started.org][Getting started]] to hash three records and verify inclusion and consistency.
+- [[file:merkle-tree.org][The Merkle tree]] and [[file:checkpoints.org][Checkpoints and cosignatures]] for the exact cryptographic layout.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the end-to-end ~stackhands~ provenance walkthrough.

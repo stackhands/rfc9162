@@ -1,0 +1,57 @@
+#+TITLE: rfc9162-sidecar
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162-sidecar
+
+CLI binary shipped with =rfc9162-log= (rustdoc: [[file:../api/rfc9162_sidecar/index.html][rfc9162_sidecar]]).
+Each subcommand taking =--dir DIR= opens =DIR/.sidecar/pack= under the writer lock and prints one line per result.
+=verify-proof= reads a standalone proof file without opening any pack.
+
+** Exit status
+
+| Code | Meaning |
+|------+---------|
+| =0= | Command succeeded |
+| =1= | Store error, corrupt proof, untrusted signature, or blob digest mismatch |
+| =2= | Command line rejected before opening or creating =DIR/.sidecar/pack= |
+
+** Synopsis
+
+#+begin_src text
+rfc9162-sidecar init         --dir DIR
+rfc9162-sidecar sync         --dir DIR [--skip NAME]... [--meta K=V]...
+rfc9162-sidecar snapshot     --dir DIR --key KEY.pem --origin ORIGIN
+rfc9162-sidecar history      --dir DIR PATH
+rfc9162-sidecar tree         --dir DIR [SIZE]
+rfc9162-sidecar diff         --dir DIR FROM TO
+rfc9162-sidecar blob         --dir DIR HEX [--out FILE]
+rfc9162-sidecar include      --dir DIR PATH --note FILE --trusted KEYLINE... [--meta K=V]...
+rfc9162-sidecar verify       --dir DIR --trusted KEYLINE... [--path REL_PATH]
+rfc9162-sidecar prove        --dir DIR --path PATH [--index N]
+rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
+#+end_src
+
+- =--meta K=V= (repeatable): stores metadata pairs on recorded changes.
+- =--skip NAME= (repeatable): skips top-level entries during =sync= (=.sidecar= is always skipped).
+- =--key KEY.pem=: PKCS#8 PEM Ed25519 signing key (=-----BEGIN PRIVATE KEY-----=).
+- =--trusted KEYLINE= (repeatable): verifier line in =name+keyid+base64= format.
+- =--note FILE=: signed checkpoint text of a child log.
+
+** Subcommands and output
+
+| Command | Output |
+|---------+--------|
+| =init= | =sidecar at DIR/.sidecar size SIZE= |
+| =sync= | One =added=, =changed=, or =deleted= line per path, then summary line with entry range and size |
+| =snapshot= | =snapshot ORIGIN size SIZE root HEX= (seals unsealed tail and signs checkpoint) |
+| =history= | Tab-separated lines oldest first: =INDEX  put  PATH  BLOBHEX  SIZE= (deletes omit blob/size) |
+| =tree= | Tab-separated live paths at =SIZE= (or current size if omitted) |
+| =diff= | Changes with index in =FROM..TO= (=TO= clamped to current size; skips manifest entries) |
+| =blob= | Raw bytes of blob =HEX= on stdout or =--out FILE= |
+| =include= | =included PATH at INDEX= (verifies child note and refuses regressions or equivocation) |
+| =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=; adds inclusion check when =--path= is given |
+| =prove= | Self-contained JSON proof carrying checkpoint note, entry bytes, hex inclusion path, and blob hash |
+| =verify-proof= | =verified proof PATH index INDEX size SIZE root HEX by N trusted key(s)= (checks optional =--blob-file= SHA-256) |
+
+See [[file:../howto/rfc9162-log.org][rfc9162-log how-to]] for a complete shell transcript.

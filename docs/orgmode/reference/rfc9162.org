@@ -1,0 +1,39 @@
+#+TITLE: rfc9162
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162
+
+Full rustdoc: [[file:../api/rfc9162/index.html][rfc9162 crate docs]].
+The crate root doc includes a tested example hashing =alpha=, =beta=, and =gamma= and verifying the inclusion proof for =beta=.
+
+#+begin_export rst
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Item
+     - Role
+   * - `leaf_hash <../api/rfc9162/fn.leaf_hash.html>`_
+     - ``SHA-256(0x00 || entry)``
+   * - `node_hash <../api/rfc9162/fn.node_hash.html>`_
+     - ``SHA-256(0x01 || left || right)``
+   * - `root <../api/rfc9162/fn.root.html>`_
+     - Merkle root of a leaf slice, including the empty slice
+   * - `inclusion_proof <../api/rfc9162/fn.inclusion_proof.html>`_
+     - Sibling hashes innermost first, or ``None`` if index >= len
+   * - `verify_inclusion <../api/rfc9162/fn.verify_inclusion.html>`_
+     - Folds a path back to a lowercase hexadecimal root
+   * - `consistency_proof <../api/rfc9162/fn.consistency_proof.html>`_
+     - Nodes recomputing old and new roots, or ``None`` if ``old == 0`` or ``old > len``
+   * - `verify_consistency <../api/rfc9162/fn.verify_consistency.html>`_
+     - Verifies a consistency proof against two lowercase hexadecimal roots
+   * - `Head <../api/rfc9162/struct.Head.html>`_
+     - Size and lowercase hex root (``over`` builds one; ``material`` formats tab-separated signing input)
+   * - `hex <../api/rfc9162/fn.hex.html>`_
+     - Lowercase hexadecimal encoding for a 32-byte hash
+   * - `from_hex <../api/rfc9162/fn.from_hex.html>`_
+     - Strict lowercase hexadecimal decoder accepting 64 digits in ``0-9a-f``
+#+end_export
+
+See [[file:../howto/rfc9162.org][rfc9162 how-to]] for runnable examples and [[file:../explanation/merkle-tree.org][The Merkle tree]] for mathematical definitions.

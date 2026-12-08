@@ -1,0 +1,21 @@
+#+TITLE: Explanation
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Explanation
+
+These pages explain the cryptographic tree shape, proof algorithms, storage layouts, and operational trade-offs behind rfc9162.
+Start with [[file:vs-other-logs.org][Why rfc9162 for HPC software provenance]] to see how tiled Merkle logs compare with flat logs, Git, and centralized servers.
+
+#+begin_export rst
+.. toctree::
+   :maxdepth: 1
+
+   vs-other-logs
+   merkle-tree
+   inclusion
+   consistency
+   tiles
+   runs
+   checkpoints
+#+end_export

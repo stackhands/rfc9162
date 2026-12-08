@@ -1,0 +1,30 @@
+#+TITLE: Runs and recovery
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Runs and recovery
+
+While =rfc9162-tiles= scans derived sidecars, =rfc9162-log= stores sorted key runs beside the tree and appends each run's manifest as a log entry itself.
+Every signed checkpoint therefore authenticates both the entries and the secondary index that locates them.
+
+** Run files and manifests
+
+A =RunManifest= records a contiguous entry range, lowest and highest keys, the SHA-256 of the run file, and the manifest entry's index once logged.
+Writers emit v3 run files (=rfc9162-log/run/v3\n=, keys front-coded in blocks of 64) and v2 manifests (=rfc9162-log/manifest/v2\n=, recording replaced manifest indices and data-tree state); readers also accept v1 and v2 runs.
+=seal= builds a run over the unsealed tail and appends its manifest.
+
+** Authenticated lookups and ranges
+
+=find= returns one =Located= value per match carrying both the entry's inclusion proof and (for sealed entries) the manifest's inclusion proof at the same tree size.
+=range= returns matches across an inclusive byte range in sorted key order.
+
+** Compaction and split logs
+
+=compact= merges live runs into one new run and appends its manifest while leaving replaced manifests in the log, so readers holding older checkpoints can still verify historical proofs.
+=Store::open_split= separates caller entries into one tile store and run files plus manifests into a second store, each with its own size, root, and checkpoint.
+
+** Recovery from an external trusted checkpoint
+
+=recover= begins from the size and root supplied to =open_trusting=, loads the consistency proof from that trusted head to the current tree, verifies it with =verify_consistency=, and returns how many entries were replayed and how many torn paths were quarantined.
+Keep the trusted checkpoint outside the directory the writer can mutate so a writer cannot substitute a truncated tree.
+See [[file:../howto/rfc9162-log.org][the rfc9162-log how-to]] for runnable examples.

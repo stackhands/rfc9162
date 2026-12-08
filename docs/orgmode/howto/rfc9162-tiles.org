@@ -1,0 +1,110 @@
+#+TITLE: rfc9162-tiles
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* rfc9162-tiles
+
+=rfc9162-tiles= persists an RFC 9162 log in the [[file:../explanation/tiles.org][C2SP tlog-tiles]] layout using =PosixStore= (directory), =PackStore= (single file), or =MemoryStore= (in-process).
+=Writer::open= and =Reader::open= take a key function; [[file:../reference/rfc9162-tiles.org][=no_keys=]] indexes only the automatic identity hash =SHA-256(entry)=.
+
+** Append to a directory and read it back
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_tiles.rs
+   :language: rust
+   :start-after: // ANCHOR: write
+   :end-before: // ANCHOR_END: write
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_tiles.rs
+   :language: rust
+   :start-after: // ANCHOR: read
+   :end-before: // ANCHOR_END: read
+   :dedent:
+#+end_export
+
+Drop the writer before opening another writer on the same store; holding =.state/treeState.lock= causes a second =Writer::open= to return =Error::Locked=.
+
+Look up entries by key and inspect the generated tile paths:
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_tiles.rs
+   :language: rust
+   :start-after: // ANCHOR: find
+   :end-before: // ANCHOR_END: find
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_tiles.rs
+   :language: rust
+   :start-after: // ANCHOR: files
+   :end-before: // ANCHOR_END: files
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_tiles.txt
+   :language: text
+#+end_export
+
+** Keep the log in one pack file
+
+=PackStore::open= creates one append-only file locked by =<pack>.lock=.
+=compact= rewrites the file to one record per live path; =open_shared= acquires the lock per write so multiple processes can append safely; =PackStore::open_read= opens read-only without taking the lock.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_pack.rs
+   :language: rust
+   :start-after: // ANCHOR: pack
+   :end-before: // ANCHOR_END: pack
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_pack.rs
+   :language: rust
+   :start-after: // ANCHOR: compact
+   :end-before: // ANCHOR_END: compact
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_pack.txt
+   :language: text
+#+end_export
+
+** Sign and cosign a checkpoint
+
+=Signer::new= binds an origin (non-empty, no spaces, no =+=) to an Ed25519 key.
+=Writer::checkpoint= publishes the signed note and refuses to regress below a larger checkpoint.
+=Cosigner= appends a =cosignature/v1= witness line checked by =verify_cosignatures=.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_checkpoint.rs
+   :language: rust
+   :start-after: // ANCHOR: sign
+   :end-before: // ANCHOR_END: sign
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_checkpoint.rs
+   :language: rust
+   :start-after: // ANCHOR: cosign
+   :end-before: // ANCHOR_END: cosign
+   :dedent:
+
+.. literalinclude:: ../../examples/src/bin/howto_checkpoint.rs
+   :language: rust
+   :start-after: // ANCHOR: pem
+   :end-before: // ANCHOR_END: pem
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_checkpoint.txt
+   :language: text
+#+end_export
+
+=Signer::from_pem= reads a PKCS#8 PEM file (=-----BEGIN PRIVATE KEY-----=), which [[file:rfc9162-log.org][rfc9162-log]] passes to =rfc9162-sidecar snapshot --key=.

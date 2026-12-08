@@ -1,0 +1,104 @@
+/* Shared styles for stackhands documentation sites (Shibuya theme). */
+
+/* Zig API pages: keep long signatures readable and source links unobtrusive. */
+dl.zig > dt.sig {
+  flex-wrap: wrap;
+  row-gap: 0.25rem;
+}
+
+dl.zig > dt.sig .zig-sig-rest {
+  white-space: pre-wrap;
+}
+
+dl.zig > dt.sig .zig-source-link,
+dl.zig > dt.sig .zig-autodoc-link {
+  margin-left: 0.75rem;
+  font-family: var(--sy-f-text, inherit);
+  font-size: 0.8em;
+  font-weight: normal;
+}
+
+dl.zig.field > dt.sig,
+dl.zig.error > dt.sig {
+  font-size: 0.95em;
+}
+
+/* Landing page hero strip (light and dark theme aware). */
+.sh-hero {
+  margin: 0 0 1.75rem 0;
+  padding: 1.35rem 1.45rem 1.2rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--sy-c-link, #0f766e) 28%, transparent);
+  background: color-mix(in srgb, var(--sy-c-link, #0f766e) 7%, var(--sy-c-bg-weak, #f8fafc));
+}
+
+.sh-hero-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  margin-bottom: 0.7rem;
+}
+
+.sh-hero-mark {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 56px;
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 10%);
+}
+
+.sh-hero-name {
+  margin: 0;
+  font-size: 1.45rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.sh-hero-sub {
+  margin: 0.15rem 0 0;
+  font-size: 0.92rem;
+  opacity: 0.82;
+}
+
+.sh-hero-tagline {
+  margin: 0.4rem 0 0.8rem;
+  font-size: 1.04rem;
+  line-height: 1.48;
+  max-width: 46rem;
+}
+
+.sh-hero-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  margin: 0 0 0.65rem;
+}
+
+.sh-hero-pills span {
+  display: inline-block;
+  padding: 0.18rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--sy-c-link, #0f766e) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sy-c-link, #0f766e) 28%, transparent);
+}
+
+.sh-hero-flow {
+  margin: 0;
+  font-family: var(--sy-f-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 0.83rem;
+  opacity: 0.88;
+}
+
+/* Comparison and routing tables: clearer contrast and code legibility. */
+table.docutils th {
+  font-weight: 650;
+}
+
+table.docutils td code,
+table.docutils th code {
+  word-break: break-word;
+}

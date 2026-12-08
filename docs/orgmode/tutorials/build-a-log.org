@@ -1,0 +1,93 @@
+#+TITLE: Build a log and verify the proofs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Build a log and verify the proofs
+
+This tutorial stores the three records from [[file:getting-started.org][Getting started]], checks proofs assembled from C2SP tiles, signs an Ed25519 checkpoint, and builds an indexed log.
+The complete source lives in =docs/examples/src/bin/tutorial.rs=.
+
+#+begin_src bash
+cargo run -q -p rfc9162-docs-examples --bin tutorial
+#+end_src
+
+From a fresh crate, add =rfc9162@0.11.0=, =rfc9162-tiles@0.11.0=, =rfc9162-log@0.11.0=, and =tempfile= (see [[file:../howto/install.org][Installation]]).
+
+** Write three records
+
+=PosixStore= writes to a directory.
+=Writer= holds the writer lock, appends each record, and writes =.state/treeState= last.
+With three entries, the level-0 tile and entry bundle are partial tiles of width 3 (see [[file:../explanation/merkle-tree.org][The Merkle tree]]).
+
+#+CAPTION: Tree of alpha, beta, and gamma.
+#+ATTR_RST: :alt Tree of alpha, beta and gamma
+[[file:../explanation/figures/tree-3.svg]]
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/tutorial.rs
+   :language: rust
+   :start-after: // ANCHOR: store
+   :end-before: // ANCHOR_END: store
+   :dedent:
+#+end_export
+
+** Read the proof back
+
+=Reader::inclusion= reconstructs the inclusion path directly from stored tiles.
+It returns the exact bytes =inclusion_proof= builds over the flat leaf slice, and =verify_inclusion= accepts it for =beta= at index 1.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/tutorial.rs
+   :language: rust
+   :start-after: // ANCHOR: read
+   :end-before: // ANCHOR_END: read
+   :dedent:
+#+end_export
+
+** Append and check consistency
+
+After the first writer drops its lock, a second writer appends =delta=, advancing the size from 3 to 4.
+=Reader::consistency= builds the three-node consistency proof described in [[file:../explanation/consistency.org][Consistency proofs]].
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/tutorial.rs
+   :language: rust
+   :start-after: // ANCHOR: grow
+   :end-before: // ANCHOR_END: grow
+   :dedent:
+#+end_export
+
+** Sign a checkpoint and open at that size
+
+=Signer= holds an Ed25519 key under origin =example.org/log=.
+=Writer::checkpoint= writes a C2SP signed note to =checkpoint=, and =Reader::open_checkpoint= verifies the signature and origin before opening at that size.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/tutorial.rs
+   :language: rust
+   :start-after: // ANCHOR: checkpoint
+   :end-before: // ANCHOR_END: checkpoint
+   :dedent:
+#+end_export
+
+** Index a log and prove the lookup
+
+=rfc9162-log= stores lookup keys in sorted runs and appends each run's manifest as a log entry.
+=seal= logs the manifest at index 2; =find= returns both the entry's inclusion path and the manifest's inclusion path at the current tree size.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/tutorial.rs
+   :language: rust
+   :start-after: // ANCHOR: index
+   :end-before: // ANCHOR_END: index
+   :dedent:
+#+end_export
+
+** Full transcript
+
+#+begin_export rst
+.. literalinclude:: ../../output/tutorial.txt
+   :language: text
+#+end_export
+
+Continue with [[file:../howto/rfc9162-tiles.org][rfc9162-tiles how-to]] for single-file packs and witness cosignatures, or [[file:../howto/rfc9162-log.org][rfc9162-log how-to]] for ranges, compaction, recovery, and =rfc9162-sidecar=.

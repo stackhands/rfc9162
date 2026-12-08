@@ -1,0 +1,86 @@
+#+TITLE: Getting started
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Getting started
+
+This tutorial hashes three records, verifies an inclusion proof for each leaf, and verifies that appending a fourth record extends the earlier tree.
+It uses only the core =rfc9162= crate.
+Storage and signed checkpoints follow in [[file:build-a-log.org][Build a log and verify the proofs]].
+
+Install Rust (>= 1.85) from [[file:../howto/install.org][Installation]] and verify the toolchain:
+
+#+begin_src bash
+rustc --version
+cargo new ct-log
+cd ct-log
+cargo add rfc9162@0.11.0
+#+end_src
+
+Replace =src/main.rs= with the steps below and run =cargo run=.
+
+** The head
+
+[[file:../reference/rfc9162.org][=leaf_hash=]] hashes each record; [[file:../reference/rfc9162.org][=Head::over=]] computes the tree size and lowercase hexadecimal root.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/getting_started.rs
+   :language: rust
+   :start-after: // ANCHOR: records
+   :end-before: // ANCHOR_END: records
+   :dedent:
+#+end_export
+
+** Inclusion
+
+[[file:../reference/rfc9162.org][=inclusion_proof=]] returns the sibling hashes for one index, innermost first.
+[[file:../reference/rfc9162.org][=verify_inclusion=]] folds that path back to the root (see [[file:../explanation/inclusion.org][Inclusion proofs]]).
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/getting_started.rs
+   :language: rust
+   :start-after: // ANCHOR: inclusion
+   :end-before: // ANCHOR_END: inclusion
+   :dedent:
+#+end_export
+
+** Consistency
+
+Appending =delta= produces a four-leaf head.
+[[file:../reference/rfc9162.org][=consistency_proof=]] returns the nodes that recompute both roots, and [[file:../reference/rfc9162.org][=verify_consistency=]] checks that the size-4 tree extends the size-3 tree (see [[file:../explanation/consistency.org][Consistency proofs]]).
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/getting_started.rs
+   :language: rust
+   :start-after: // ANCHOR: consistency
+   :end-before: // ANCHOR_END: consistency
+   :dedent:
+#+end_export
+
+** Bytes a signature can cover
+
+[[file:../reference/rfc9162.org][=Head::material=]] formats the domain, size, and hexadecimal root separated by tabs.
+=rfc9162-tiles= signs a [[file:../explanation/checkpoints.org][C2SP checkpoint]] over the same size and root.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/getting_started.rs
+   :language: rust
+   :start-after: // ANCHOR: material
+   :end-before: // ANCHOR_END: material
+   :dedent:
+#+end_export
+
+** Output
+
+=cargo run -q= prints:
+
+#+begin_export rst
+.. literalinclude:: ../../output/getting_started.txt
+   :language: text
+#+end_export
+
+The root at size 3 is =385da30f3917282c8939dff851957e519ab1846b1351a14c0adb3b11632742aa=.
+=alpha= and =beta= each need two siblings; =gamma= needs one.
+The consistency proof from size 3 to size 4 carries three nodes and verifies.
+
+Next, continue to [[file:build-a-log.org][Build a log and verify the proofs]] to store the tiles on disk and verify proofs from the store.

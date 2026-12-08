@@ -1,0 +1,29 @@
+[workspace]
+name = "rfc9162"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64"]
+
+[feature.docs.dependencies]
+python = "3.13.*"
+emacs = "30.*"
+curl = "*"
+lychee = "*"
+sphinx = "9.*"
+myst-parser = "*"
+shibuya = "*"
+sphinx-copybutton = "*"
+sphinx-design = "*"
+sphinx-sitemap = "*"
+
+[feature.docs.tasks]
+mkrst = { cmd = "emacs -Q --batch --load export.el", cwd = "docs" }
+exporttest = { cmd = "python docs/tools/test_export.py" }
+sphinxbld = { cmd = "sphinx-build -W -n --keep-going -d docs/build/doctrees -b html docs/source docs/build/html", depends-on = ["mkrst"] }
+rustdoc = { cmd = "bash scripts/build-docs.sh --rustdoc-only", depends-on = ["sphinxbld"] }
+doccheck = { cmd = "python docs/tools/check_site.py docs/build/html --sources docs/orgmode --exempt changelog.html", depends-on = ["rustdoc"] }
+docbld = { depends-on = ["exporttest", "doccheck"] }
+linkcheck = { cmd = "lychee --config lychee.toml --no-progress 'docs/build/html/**/*.html'" }
+docdel = { cmd = "rm -rf docs/build && git clean -fdX docs/source" }
+
+[environments]
+docs = { features = ["docs"], no-default-feature = true }

@@ -1,0 +1,24 @@
+#+TITLE: Reference
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Reference
+
+Exact API item maps for all three crates, generated rustdoc under =api/=, and the complete =rfc9162-sidecar= CLI specification.
+
+| Component | Summary | Rustdoc |
+|-----------+---------+---------|
+| [[file:rfc9162.org][rfc9162]] | Leaf/node hashing, Merkle roots, inclusion & consistency proofs, =Head= | [[file:../api/rfc9162/index.html][api/rfc9162]] |
+| [[file:rfc9162-tiles.org][rfc9162-tiles]] | C2SP =tlog-tiles= stores (=PosixStore=, =PackStore=, =MemoryStore=), checkpoints, cosignatures | [[file:../api/rfc9162_tiles/index.html][api/rfc9162_tiles]] |
+| [[file:rfc9162-log.org][rfc9162-log]] | Authenticated sorted-run log, recovery, split logs, and =Sidecar= library API | [[file:../api/rfc9162_log/index.html][api/rfc9162_log]] |
+| [[file:sidecar.org][rfc9162-sidecar]] | Command-line subcommands, flags, output format, and exit codes | [[file:../api/rfc9162_sidecar/index.html][api/rfc9162_sidecar]] |
+
+#+begin_export rst
+.. toctree::
+   :maxdepth: 1
+
+   rfc9162
+   rfc9162-tiles
+   rfc9162-log
+   sidecar
+#+end_export

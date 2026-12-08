@@ -1,0 +1,34 @@
+#+TITLE: Changelog
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Changelog
+
+Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
+All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
+
+** 0.11.0 (2026-11-17)
+
+- *Features:* Added =rfc9162-sidecar prove= (standalone checkpoint + inclusion proof JSON) and =verify-proof= (offline verification with optional =--blob-file= digest check), plus =rfc9162-sidecar verify= for offline checkpoint and inclusion verification.
+- *Fixes:* Refused truncated sidecar counts/key lengths and >256-entry bundles; fixed tree split overflow above 2^63; made retried seal/compaction after partial crash idempotent; enforced exit code 2 before creating packs on invalid CLI args; capped =PackStore= record header allocation against file bounds; made =PosixStore::create_new= crash-atomic via temp-file + hard link; unified temp-file counters across =PosixStore= handles; enforced monotonic checkpoint consistency in =Writer::checkpoint=.
+- *Docs & CI:* Documented Rust 1.85 MSRV across crates and examples; expanded proof test vectors and =cargo metadata= target-dir lookup.
+
+** 0.10.0 (2026-11-09)
+
+- Added v2/v3 front-coded blocked run formats (=~130 us= p50 =Index::find= at 1,000,000 entries vs ~1 ms scan), multi-process =PackStore::open_shared= / =open_shared_waiting=, and compacted pack live-table index headers.
+
+** 0.9.0 (2026-11-08)
+
+- Added the =rfc9162-sidecar= CLI binary (=init=, =sync=, =snapshot=, =history=, =tree=, =diff=, =blob=, =include=).
+
+** 0.8.0 - 0.8.1 (2026-11-08)
+
+- Added =rfc9162-log::Sidecar= (=sync_dir=, =include_checkpoint=, content-addressed blobs) and prefix reads of widened partial tiles for readers pinned to older checkpoints.
+
+** 0.7.0 (2026-11-08)
+
+- Published =rfc9162-tiles= (C2SP =tlog-tiles=, =PosixStore=, =PackStore=, Ed25519 signed checkpoints, cosignatures) and =rfc9162-log= (authenticated sorted runs and split logs).
+
+** 0.6.1 (2026-11-05)
+
+- Initial standalone publication of =rfc9162= split out from =deedar=.
