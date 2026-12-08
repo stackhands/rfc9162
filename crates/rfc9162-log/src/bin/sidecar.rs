@@ -29,8 +29,14 @@ use sha2::{Digest, Sha256};
 
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::SigningKey;
-use rfc9162_log::{sidecar::sidecar_keys, store::tiles_keys, Change, Op, Sidecar};
-use rfc9162_tiles::{checkpoint, Checkpoint, Note, PackStore, Reader, Signer, TileStore, Verifier};
+use rfc9162_log::{
+    sidecar::sidecar_keys,
+    store::{tiles_keys, Index, MANIFEST_MAGIC},
+    Change, Op, Sidecar,
+};
+use rfc9162_tiles::{
+    checkpoint, log::TreeState, Checkpoint, Note, PackStore, Reader, Signer, TileStore, Verifier,
+};
 
 const SIDECAR_DIR: &str = ".sidecar";
 
@@ -136,30 +142,64 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         text.parse::<u64>()
             .map_err(|_| format!("{what} {text:?} is not a number"))
     };
+    let no_extra = |what: &str, items: &[String]| -> Result<(), String> {
+        if items.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{what} takes no extra argument {:?}", items[0]))
+        }
+    };
     let command = match name.as_str() {
-        "init" => Command::Init,
-        "sync" => Command::Sync,
-        "snapshot" => Command::Snapshot {
-            key: key.ok_or("--key KEY.pem is needed")?,
-            origin: origin.ok_or("--origin ORIGIN is needed")?,
-        },
-        "history" => Command::History {
-            path: rest.first().cloned().ok_or("history needs a PATH")?,
-        },
-        "tree" => Command::Tree {
-            size: rest.first().map(|t| number("SIZE", t)).transpose()?,
-        },
+        "init" => {
+            no_extra("init", &rest)?;
+            Command::Init
+        }
+        "sync" => {
+            no_extra("sync", &rest)?;
+            Command::Sync
+        }
+        "snapshot" => {
+            no_extra("snapshot", &rest)?;
+            Command::Snapshot {
+                key: key.ok_or("--key KEY.pem is needed")?,
+                origin: origin.ok_or("--origin ORIGIN is needed")?,
+            }
+        }
+        "history" => {
+            if rest.len() > 1 {
+                return Err(format!("history takes one PATH, got extra {:?}", rest[1]));
+            }
+            Command::History {
+                path: rest.first().cloned().ok_or("history needs a PATH")?,
+            }
+        }
+        "tree" => {
+            if rest.len() > 1 {
+                return Err(format!("tree takes at most one SIZE, got extra {:?}", rest[1]));
+            }
+            Command::Tree {
+                size: rest.first().map(|t| number("SIZE", t)).transpose()?,
+            }
+        }
         "diff" => match rest.as_slice() {
-            [from, to, ..] => Command::Diff {
+            [from, to] => Command::Diff {
                 from: number("FROM", from)?,
                 to: number("TO", to)?,
             },
-            _ => return Err("diff needs FROM TO".to_string()),
+            _ => return Err("diff needs exactly FROM TO".to_string()),
         },
-        "blob" => Command::Blob {
-            hex: rest.first().cloned().ok_or("blob needs HEX")?,
-        },
+        "blob" => {
+            if rest.len() > 1 {
+                return Err(format!("blob takes one HEX, got extra {:?}", rest[1]));
+            }
+            Command::Blob {
+                hex: rest.first().cloned().ok_or("blob needs HEX")?,
+            }
+        }
         "include" => {
+            if rest.len() > 1 {
+                return Err(format!("include takes one PATH, got extra {:?}", rest[1]));
+            }
             let path = rest.first().cloned().ok_or("include needs a PATH")?;
             let note = note.ok_or("--note FILE is needed")?;
             if trusted.is_empty() {
@@ -176,6 +216,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             }
         }
         "verify" => {
+            no_extra("verify", &rest)?;
             if trusted.is_empty() {
                 return Err("--trusted KEYLINE is needed at least once".to_string());
             }
@@ -189,15 +230,22 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             }
         }
         "prove" => {
-            let path = verify_path
-                .or_else(|| rest.first().cloned())
-                .ok_or("prove needs --path PATH")?;
+            let path = if let Some(p) = verify_path {
+                no_extra("prove", &rest)?;
+                p
+            } else {
+                if rest.len() > 1 {
+                    return Err(format!("prove takes one PATH, got extra {:?}", rest[1]));
+                }
+                rest.first().cloned().ok_or("prove needs --path PATH")?
+            };
             Command::Prove {
                 path,
                 index: index.as_deref().map(|t| number("INDEX", t)).transpose()?,
             }
         }
         "verify-proof" => {
+            no_extra("verify-proof", &rest)?;
             let proof = proof.ok_or("--proof FILE is needed")?;
             if trusted.is_empty() {
                 return Err("--trusted KEYLINE is needed at least once".to_string());
@@ -232,6 +280,43 @@ fn open(dir: &Path) -> Result<PackStore, String> {
     PackStore::open(&pack).map_err(|e| format!("open {}: {e}", pack.display()))
 }
 
+fn open_read(dir: &Path) -> Result<PackStore, String> {
+    let pack = dir.join(SIDECAR_DIR).join("pack");
+    PackStore::open_read(&pack).map_err(|e| format!("open {}: {e}", pack.display()))
+}
+
+fn decode_change(bytes: &[u8]) -> Option<Change> {
+    if bytes.starts_with(MANIFEST_MAGIC) {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn read_diff(store: &PackStore, from: u64, to: Option<u64>) -> Result<Vec<(u64, Change)>, String> {
+    let Some(state) = TreeState::read(store).map_err(|e| format!("read tree state: {e}"))? else {
+        return Ok(Vec::new());
+    };
+    let end = to.map_or(state.size, |t| t.min(state.size));
+    if from >= end {
+        return Ok(Vec::new());
+    }
+    let keys = sidecar_keys();
+    let reader = Reader::at(store, state.size, state.root, tiles_keys(&keys))
+        .map_err(|e| format!("open reader: {e}"))?;
+    let mut out = Vec::new();
+    for index in from..end {
+        if let Some(bytes) = reader
+            .get(index)
+            .map_err(|e| format!("read entry {index}: {e}"))?
+        {
+            if let Some(change) = decode_change(&bytes) {
+                out.push((index, change));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let dir = args.dir.as_path();
     let out = io::stdout();
@@ -248,6 +333,79 @@ fn run(args: &Args) -> Result<(), String> {
         } => {
             return verify_proof(proof, trusted, blob_file.as_deref(), &mut out);
         }
+        Command::History { path } => {
+            let store = open_read(dir)?;
+            let Some(state) =
+                TreeState::read(&store).map_err(|e| format!("history: tree state: {e}"))?
+            else {
+                return Ok(());
+            };
+            let index_view = Index::at(&store, state.size, state.root, sidecar_keys())
+                .map_err(|e| format!("history: index: {e}"))?;
+            let key = format!("path={path}").into_bytes();
+            let located = index_view
+                .find(&key)
+                .map_err(|e| format!("history: find: {e}"))?;
+            for item in located {
+                let index = item.entry.index;
+                let bytes = index_view
+                    .reader()
+                    .get(index)
+                    .map_err(|e| format!("history: read {index}: {e}"))?
+                    .ok_or_else(|| format!("history: entry {index} missing"))?;
+                let change = decode_change(&bytes)
+                    .ok_or_else(|| format!("history: entry {index} is not a change"))?;
+                writeln!(out, "{}", describe(index, &change))
+                    .map_err(|e| format!("stdout: {e}"))?;
+            }
+            return Ok(());
+        }
+        Command::Tree { size } => {
+            let store = open_read(dir)?;
+            let mut tree: BTreeMap<String, (u64, Change)> = BTreeMap::new();
+            for (index, change) in read_diff(&store, 0, *size)? {
+                match change.op {
+                    Op::Put => {
+                        tree.insert(change.path.clone(), (index, change));
+                    }
+                    Op::Delete => {
+                        tree.remove(&change.path);
+                    }
+                    Op::Checkpoint => {}
+                }
+            }
+            for (path, (index, change)) in tree {
+                writeln!(
+                    out,
+                    "{path}\t{index}\t{}\t{}",
+                    change.blob.as_deref().unwrap_or("-"),
+                    change.size.unwrap_or(0)
+                )
+                .map_err(|e| format!("stdout: {e}"))?;
+            }
+            return Ok(());
+        }
+        Command::Diff { from, to } => {
+            let store = open_read(dir)?;
+            for (index, change) in read_diff(&store, *from, Some(*to))? {
+                writeln!(out, "{}", describe(index, &change))
+                    .map_err(|e| format!("stdout: {e}"))?;
+            }
+            return Ok(());
+        }
+        Command::Blob { hex } => {
+            let store = open_read(dir)?;
+            let bytes = store
+                .get(&format!("blob/{hex}"))
+                .map_err(|e| format!("blob: {e}"))?
+                .ok_or(format!("no blob {hex}"))?;
+            match &args.out {
+                Some(file) => std::fs::write(file, &bytes)
+                    .map_err(|e| format!("write {}: {e}", file.display()))?,
+                None => out.write_all(&bytes).map_err(|e| format!("stdout: {e}"))?,
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let store = open(dir)?;
@@ -260,7 +418,7 @@ fn run(args: &Args) -> Result<(), String> {
                 dir.join(SIDECAR_DIR).display(),
                 sidecar.size()
             )
-            .ok();
+            .map_err(|e| format!("stdout: {e}"))?;
         }
         Command::Sync => {
             let mut skip: Vec<&str> = vec![SIDECAR_DIR];
@@ -269,13 +427,13 @@ fn run(args: &Args) -> Result<(), String> {
                 .sync_dir(dir, &skip, &args.meta)
                 .map_err(|e| format!("sync: {e}"))?;
             for path in &synced.added {
-                writeln!(out, "added {path}").ok();
+                writeln!(out, "added {path}").map_err(|e| format!("stdout: {e}"))?;
             }
             for path in &synced.changed {
-                writeln!(out, "changed {path}").ok();
+                writeln!(out, "changed {path}").map_err(|e| format!("stdout: {e}"))?;
             }
             for path in &synced.deleted {
-                writeln!(out, "deleted {path}").ok();
+                writeln!(out, "deleted {path}").map_err(|e| format!("stdout: {e}"))?;
             }
             writeln!(
                 out,
@@ -288,7 +446,7 @@ fn run(args: &Args) -> Result<(), String> {
                 synced.entries.end,
                 sidecar.size()
             )
-            .ok();
+            .map_err(|e| format!("stdout: {e}"))?;
         }
         Command::Snapshot { key, origin } => {
             let pem = std::fs::read_to_string(key)
@@ -308,42 +466,7 @@ fn run(args: &Args) -> Result<(), String> {
                 checkpoint.size,
                 rfc9162::hex(&checkpoint.root)
             )
-            .ok();
-        }
-        Command::History { path } => {
-            for found in sidecar.history(path).map_err(|e| format!("history: {e}"))? {
-                writeln!(out, "{}", describe(found.index, &found.change)).ok();
-            }
-        }
-        Command::Tree { size } => {
-            let size = size.unwrap_or_else(|| sidecar.size());
-            for (path, (index, change)) in
-                sidecar.tree_at(size).map_err(|e| format!("tree: {e}"))?
-            {
-                writeln!(
-                    out,
-                    "{path}\t{index}\t{}\t{}",
-                    change.blob.as_deref().unwrap_or("-"),
-                    change.size.unwrap_or(0)
-                )
-                .ok();
-            }
-        }
-        Command::Diff { from, to } => {
-            for (index, change) in sidecar.diff(*from, *to).map_err(|e| format!("diff: {e}"))? {
-                writeln!(out, "{}", describe(index, &change)).ok();
-            }
-        }
-        Command::Blob { hex } => {
-            let bytes = sidecar
-                .blob(hex)
-                .map_err(|e| format!("blob: {e}"))?
-                .ok_or(format!("no blob {hex}"))?;
-            match &args.out {
-                Some(file) => std::fs::write(file, &bytes)
-                    .map_err(|e| format!("write {}: {e}", file.display()))?,
-                None => out.write_all(&bytes).map_err(|e| format!("stdout: {e}"))?,
-            }
+            .map_err(|e| format!("stdout: {e}"))?;
         }
         Command::Include {
             path,
@@ -358,17 +481,23 @@ fn run(args: &Args) -> Result<(), String> {
             let index = sidecar
                 .include_checkpoint(path, &note, trusted, args.meta.clone())
                 .map_err(|e| format!("include: {e}"))?;
-            writeln!(out, "included {path} at {index}").ok();
+            writeln!(out, "included {path} at {index}").map_err(|e| format!("stdout: {e}"))?;
         }
-        Command::Verify { .. } | Command::Prove { .. } | Command::VerifyProof { .. } => {
-            unreachable!("verify, prove and verify-proof return early")
+        Command::Verify { .. }
+        | Command::Prove { .. }
+        | Command::VerifyProof { .. }
+        | Command::History { .. }
+        | Command::Tree { .. }
+        | Command::Diff { .. }
+        | Command::Blob { .. } => {
+            unreachable!("read-only commands return early")
         }
     }
     Ok(())
 }
 
 fn prove(dir: &Path, path: &str, index: Option<u64>, out: &mut impl Write) -> Result<(), String> {
-    let store = open(dir)?;
+    let store = open_read(dir)?;
     let checkpoint_bytes = store
         .get("checkpoint")
         .map_err(|e| format!("prove: read checkpoint: {e}"))?
@@ -468,7 +597,7 @@ fn prove(dir: &Path, path: &str, index: Option<u64>, out: &mut impl Write) -> Re
     obj.insert("size".into(), serde_json::json!(checkpoint.size));
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
         .map_err(|e| format!("prove: {e}"))?;
-    writeln!(out, "{text}").ok();
+    writeln!(out, "{text}").map_err(|e| format!("stdout: {e}"))?;
     Ok(())
 }
 
@@ -583,7 +712,7 @@ fn verify_proof(
         "verified proof {path} index {index} size {size} root {root_hex} by {} trusted key(s)",
         signed.len()
     )
-    .ok();
+    .map_err(|e| format!("stdout: {e}"))?;
     Ok(())
 }
 
@@ -593,7 +722,7 @@ fn verify(
     path: Option<&str>,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let store = open(dir)?;
+    let store = open_read(dir)?;
     let checkpoint_bytes = store
         .get("checkpoint")
         .map_err(|e| format!("verify: read checkpoint: {e}"))?
@@ -613,7 +742,7 @@ fn verify(
         root_hex,
         signed.len()
     )
-    .ok();
+    .map_err(|e| format!("stdout: {e}"))?;
 
     if let Some(path) = path {
         let keys = sidecar_keys();
@@ -659,7 +788,7 @@ fn verify(
             },
             inclusion.len()
         )
-        .ok();
+        .map_err(|e| format!("stdout: {e}"))?;
     }
     Ok(())
 }

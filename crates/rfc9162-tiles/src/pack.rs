@@ -36,12 +36,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::store::TileStore;
+
+static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The first bytes of a pack file as this version writes it (format v2,
 /// whose first record may be an index).
@@ -160,7 +163,7 @@ impl PackStore {
         // A writer owns the tail: whatever a crash left past the last good
         // record is dropped before anything is appended after it.
         {
-            let inner = store.inner.lock().unwrap();
+            let inner = store.lock_inner()?;
             let valid = inner.valid_len;
             if inner.file.metadata()?.len() != valid {
                 inner.file.set_len(valid)?;
@@ -226,7 +229,7 @@ impl PackStore {
 
     /// Whether the pack holds no path.
     pub fn is_empty(&self) -> io::Result<bool> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         self.refresh(&mut inner)?;
         Ok(inner.live.is_empty())
     }
@@ -234,7 +237,7 @@ impl PackStore {
     /// Bytes the live records occupy, framing, magic and index included: the
     /// pack after a compaction is exactly this long.
     pub fn live_bytes(&self) -> io::Result<u64> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         self.refresh(&mut inner)?;
         Ok(inner.live_bytes)
     }
@@ -244,51 +247,60 @@ impl PackStore {
     /// they are over entry bytes, and every live path keeps its bytes.
     pub fn compact(&self) -> io::Result<Compacted> {
         self.need_writer()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let _lock = self.begin(&mut inner)?;
         self.refresh(&mut inner)?;
         let before = inner.valid_len;
-        let temp = self.path.with_extension("compacting");
-        let mut out = File::create(&temp)?;
-        out.write_all(PACK_MAGIC)?;
-        let current: Vec<(String, Slot)> = inner
-            .live
-            .iter()
-            .map(|(path, slot)| (path.clone(), *slot))
-            .collect();
-        let names: usize = current.iter().map(|(p, _)| p.len()).sum();
-        let first = PACK_MAGIC.len() as u64 + index_len(current.len(), names);
-        let mut offset = first;
-        let mut live = BTreeMap::new();
-        let mut records = Vec::with_capacity(current.len());
-        for (path, slot) in &current {
-            let stored = read_record(&mut inner.file, slot)?;
-            let record = encode_stored(KIND_PUT, slot.codec, path, &stored, slot.raw)?;
-            let body_at = offset + (HEAD_LEN + path.len()) as u64;
-            live.insert(
-                path.clone(),
-                Slot {
-                    start: offset,
-                    offset: body_at,
-                    stored: slot.stored,
-                    raw: slot.raw,
-                    codec: slot.codec,
-                },
-            );
-            offset += record.len() as u64;
-            records.push(record);
-        }
-        let index = encode_index(offset, &live)?;
-        debug_assert_eq!(PACK_MAGIC.len() as u64 + index.len() as u64, first);
-        out.write_all(&index)?;
-        for record in &records {
-            out.write_all(record)?;
-        }
+        let (temp, mut out) = create_compact_temp(&self.path)?;
+        let res = (|| -> io::Result<(u64, BTreeMap<String, Slot>)> {
+            out.write_all(PACK_MAGIC)?;
+            let current: Vec<(String, Slot)> = inner
+                .live
+                .iter()
+                .map(|(path, slot)| (path.clone(), *slot))
+                .collect();
+            let names: usize = current.iter().map(|(p, _)| p.len()).sum();
+            let first = PACK_MAGIC.len() as u64 + index_len(current.len(), names);
+            let mut offset = first;
+            let mut live = BTreeMap::new();
+            let mut records = Vec::with_capacity(current.len());
+            for (path, slot) in &current {
+                let stored = read_record(&mut inner.file, slot)?;
+                let record = encode_stored(KIND_PUT, slot.codec, path, &stored, slot.raw)?;
+                let body_at = offset + (HEAD_LEN + path.len()) as u64;
+                live.insert(
+                    path.clone(),
+                    Slot {
+                        start: offset,
+                        offset: body_at,
+                        stored: slot.stored,
+                        raw: slot.raw,
+                        codec: slot.codec,
+                    },
+                );
+                offset += record.len() as u64;
+                records.push(record);
+            }
+            let index = encode_index(offset, &live)?;
+            debug_assert_eq!(PACK_MAGIC.len() as u64 + index.len() as u64, first);
+            out.write_all(&index)?;
+            for record in &records {
+                out.write_all(record)?;
+            }
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&temp, &self.path)?;
+            sync_parent(&self.path)?;
+            Ok((offset, live))
+        })();
+        let (offset, live) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&temp);
+                return Err(e);
+            }
+        };
         let live_bytes = offset;
-        out.sync_all()?;
-        drop(out);
-        fs::rename(&temp, &self.path)?;
-        sync_parent(&self.path)?;
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         #[cfg(unix)]
         let inode = {
@@ -308,6 +320,12 @@ impl PackStore {
             after: offset,
             paths: inner.live.len(),
         })
+    }
+
+    fn lock_inner(&self) -> io::Result<MutexGuard<'_, Inner>> {
+        self.inner
+            .lock()
+            .map_err(|_| io::Error::other("pack store mutex poisoned"))
     }
 
     fn open_with(path: PathBuf, writer: bool) -> io::Result<Self> {
@@ -467,7 +485,7 @@ impl Drop for PackStore {
 
 impl TileStore for PackStore {
     fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         self.refresh(&mut inner)?;
         let Some(slot) = inner.live.get(path).copied() else {
             return Ok(None);
@@ -479,7 +497,7 @@ impl TileStore for PackStore {
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         check_path(path)?;
         self.need_writer()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let _lock = self.begin(&mut inner)?;
         let slot = self.append(&mut inner, KIND_PUT, path, bytes)?;
         record_live(&mut inner, path, slot);
@@ -489,7 +507,7 @@ impl TileStore for PackStore {
     fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
         check_path(path)?;
         self.need_writer()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let _lock = self.begin(&mut inner)?;
         if inner.live.contains_key(path) {
             return Ok(false);
@@ -501,7 +519,7 @@ impl TileStore for PackStore {
 
     fn delete(&self, path: &str) -> io::Result<bool> {
         self.need_writer()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let _lock = self.begin(&mut inner)?;
         if !inner.live.contains_key(path) {
             return Ok(false);
@@ -514,7 +532,7 @@ impl TileStore for PackStore {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         check_path(to)?;
         self.need_writer()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let _lock = self.begin(&mut inner)?;
         let Some(slot) = inner.live.get(from).copied() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, from.to_string()));
@@ -526,7 +544,7 @@ impl TileStore for PackStore {
     }
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         self.refresh(&mut inner)?;
         Ok(inner
             .live
@@ -537,9 +555,29 @@ impl TileStore for PackStore {
     }
 
     fn exists(&self, path: &str) -> io::Result<bool> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         self.refresh(&mut inner)?;
         Ok(inner.live.contains_key(path))
+    }
+}
+
+fn create_compact_temp(pack_path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = pack_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = pack_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pack");
+    loop {
+        let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{base}.compacting-{}-{seq}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -658,10 +696,14 @@ fn unpack(slot: &Slot, stored: Vec<u8>) -> io::Result<Vec<u8>> {
     match slot.codec {
         CODEC_RAW => Ok(stored),
         CODEC_DEFLATE => {
-            let raw = miniz_oxide::inflate::decompress_to_vec(&stored).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("pack record: {e:?}"))
+            let max_raw = usize::try_from(slot.raw).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "pack record size overflows")
             })?;
-            if raw.len() != slot.raw as usize {
+            let raw =
+                miniz_oxide::inflate::decompress_to_vec_with_limit(&stored, max_raw).map_err(
+                    |e| io::Error::new(io::ErrorKind::InvalidData, format!("pack record: {e:?}")),
+                )?;
+            if raw.len() != max_raw {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "pack record inflates to the wrong length",
@@ -731,14 +773,29 @@ fn read_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
     if inner.file.read_exact(&mut head).is_err() || head[0] != KIND_INDEX || head[1] != CODEC_RAW {
         return Ok(());
     }
-    let path_len = u16::from_be_bytes([head[2], head[3]]) as usize;
-    let stored_len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    let end = at + (HEAD_LEN + path_len + stored_len + DIGEST_LEN) as u64;
+    let path_len = u64::from(u16::from_be_bytes([head[2], head[3]]));
+    let stored_len_u32 = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    let record_len = (HEAD_LEN as u64)
+        .checked_add(path_len)
+        .and_then(|v| v.checked_add(u64::from(stored_len_u32)))
+        .and_then(|v| v.checked_add(DIGEST_LEN as u64));
+    let Some(end) = record_len.and_then(|n| at.checked_add(n)) else {
+        return Ok(());
+    };
     if path_len != 0 || end > file_len {
         return Ok(());
     }
+    let Ok(stored_len) = usize::try_from(stored_len_u32) else {
+        return Ok(());
+    };
+    let Some(total_len) = HEAD_LEN
+        .checked_add(stored_len)
+        .and_then(|v| v.checked_add(DIGEST_LEN))
+    else {
+        return Ok(());
+    };
     let mut record = head.to_vec();
-    record.resize(HEAD_LEN + stored_len + DIGEST_LEN, 0);
+    record.resize(total_len, 0);
     inner.file.read_exact(&mut record[HEAD_LEN..])?;
     let (framed, digest) = record.split_at(HEAD_LEN + stored_len);
     if Sha256::digest(framed).as_slice() != digest {
@@ -840,17 +897,35 @@ fn scan(inner: &mut Inner) -> io::Result<()> {
         }
         let kind = head[0];
         let codec = head[1];
-        let path_len = u16::from_be_bytes([head[2], head[3]]) as usize;
-        let stored_len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let path_len_u64 = u64::from(u16::from_be_bytes([head[2], head[3]]));
+        let stored_len_u32 = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
         let raw = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
         // The lengths come from bytes a crash may have torn: the buffer is
         // sized only for a record the file holds.
-        if at + (HEAD_LEN + path_len + stored_len + DIGEST_LEN) as u64 > end {
+        let Some(rec_end) = (HEAD_LEN as u64)
+            .checked_add(path_len_u64)
+            .and_then(|v| v.checked_add(u64::from(stored_len_u32)))
+            .and_then(|v| v.checked_add(DIGEST_LEN as u64))
+            .and_then(|n| at.checked_add(n))
+        else {
+            break;
+        };
+        if rec_end > end {
             break;
         }
+        let path_len = path_len_u64 as usize;
+        let Ok(stored_len) = usize::try_from(stored_len_u32) else {
+            break;
+        };
+        let Some(framed_len) = HEAD_LEN
+            .checked_add(path_len)
+            .and_then(|v| v.checked_add(stored_len))
+        else {
+            break;
+        };
         record.clear();
         record.extend_from_slice(&head);
-        record.resize(HEAD_LEN + path_len + stored_len, 0);
+        record.resize(framed_len, 0);
         if reader.read_exact(&mut record[HEAD_LEN..]).is_err()
             || reader.read_exact(&mut digest).is_err()
         {
@@ -1055,5 +1130,20 @@ mod tests {
         for i in 0..6 {
             assert_eq!(reader.get(&format!("p/{i}")).unwrap(), Some(body(i)));
         }
+    }
+
+    #[test]
+    fn deflate_bomb_exceeding_declared_raw_length_is_rejected_without_unbounded_inflate() {
+        let payload = vec![b'A'; 65_536];
+        let compressed = miniz_oxide::deflate::compress_to_vec(&payload, 6);
+        let slot = Slot {
+            start: 0,
+            offset: 0,
+            stored: compressed.len() as u32,
+            raw: 16,
+            codec: CODEC_DEFLATE,
+        };
+        let err = unpack(&slot, compressed).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

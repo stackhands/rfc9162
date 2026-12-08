@@ -103,7 +103,10 @@ impl Checkpoint {
         let size = lines
             .next()
             .ok_or_else(|| Error::Format("checkpoint has no size".to_string()))?;
-        if size != "0" && (size.starts_with('0') || size.is_empty()) {
+        if size.is_empty()
+            || !size.bytes().all(|b| b.is_ascii_digit())
+            || (size != "0" && size.starts_with('0'))
+        {
             return Err(Error::Format(format!("size {size:?} is not canonical")));
         }
         let size: u64 = size
@@ -489,5 +492,19 @@ impl Cosigner {
             key_id: self.key_id,
             payload: cosignature_payload(timestamp, &signature.to_bytes()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_canonical_plus_sign_in_size() {
+        let root_b64 = base64::encode(&[0u8; 32]);
+        let bad = format!("example.org/log\n+1\n{root_b64}\n");
+        assert!(Checkpoint::parse(&bad).is_err());
+        let good = format!("example.org/log\n1\n{root_b64}\n");
+        assert_eq!(Checkpoint::parse(&good).unwrap().size, 1);
     }
 }

@@ -135,30 +135,35 @@ impl Sidecar {
             *bytes.get(1).ok_or_else(|| corrupt("cut"))?,
             *bytes.get(2).ok_or_else(|| corrupt("cut"))?,
         ]));
-        let filter_len = u32::from_be_bytes(
+        let filter_len = usize::try_from(u32::from_be_bytes(
             bytes
                 .get(3..7)
                 .ok_or_else(|| corrupt("cut"))?
                 .try_into()
                 .expect("four bytes"),
-        ) as usize;
-        let filter = Bloom::from_bytes(bytes.get(7..7 + filter_len).ok_or_else(|| corrupt("cut"))?)
-            .map_err(|e| corrupt(&e.to_string()))?;
-        let mut at = 7 + filter_len;
+        ))
+        .map_err(|_| corrupt("filter length overflows"))?;
+        let filter_end = 7usize
+            .checked_add(filter_len)
+            .ok_or_else(|| corrupt("cut"))?;
+        let filter =
+            Bloom::from_bytes(bytes.get(7..filter_end).ok_or_else(|| corrupt("cut"))?)
+                .map_err(|e| corrupt(&e.to_string()))?;
+        let mut at = filter_end;
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
-            let len = usize::from(u16::from_be_bytes([
-                *bytes.get(at).ok_or_else(|| corrupt("cut"))?,
-                *bytes.get(at + 1).ok_or_else(|| corrupt("cut"))?,
-            ]));
-            at += 2;
+            let next_at = at.checked_add(2).ok_or_else(|| corrupt("cut"))?;
+            let len_bytes = bytes.get(at..next_at).ok_or_else(|| corrupt("cut"))?;
+            let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            at = next_at;
+            let key_end = at.checked_add(len).ok_or_else(|| corrupt("cut"))?;
             let key = bytes
-                .get(at..at + len)
+                .get(at..key_end)
                 .ok_or_else(|| corrupt("cut"))?
                 .to_vec();
-            at += len;
+            at = key_end;
             let offset = *bytes.get(at).ok_or_else(|| corrupt("cut"))?;
-            at += 1;
+            at = at.checked_add(1).ok_or_else(|| corrupt("cut"))?;
             pairs.push((key, offset));
         }
         if at != bytes.len() {
