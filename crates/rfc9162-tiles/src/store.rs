@@ -337,8 +337,7 @@ impl TileStore for MemoryStore {
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.lock_files()?
-            .insert(path.to_string(), bytes.to_vec());
+        self.lock_files()?.insert(path.to_string(), bytes.to_vec());
         Ok(())
     }
 
@@ -417,9 +416,18 @@ mod tests {
     fn empty_file_path_is_rejected_while_empty_list_prefix_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let store = PosixStore::open(dir.path()).unwrap();
-        assert_eq!(store.get("").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(store.put("", b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(store.exists("").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            store.get("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.put("", b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.exists("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert!(store.list("").unwrap().is_empty());
     }
 }

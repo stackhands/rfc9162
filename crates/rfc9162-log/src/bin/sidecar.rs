@@ -175,7 +175,10 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         }
         "tree" => {
             if rest.len() > 1 {
-                return Err(format!("tree takes at most one SIZE, got extra {:?}", rest[1]));
+                return Err(format!(
+                    "tree takes at most one SIZE, got extra {:?}",
+                    rest[1]
+                ));
             }
             Command::Tree {
                 size: rest.first().map(|t| number("SIZE", t)).transpose()?,

@@ -146,9 +146,8 @@ impl Sidecar {
         let filter_end = 7usize
             .checked_add(filter_len)
             .ok_or_else(|| corrupt("cut"))?;
-        let filter =
-            Bloom::from_bytes(bytes.get(7..filter_end).ok_or_else(|| corrupt("cut"))?)
-                .map_err(|e| corrupt(&e.to_string()))?;
+        let filter = Bloom::from_bytes(bytes.get(7..filter_end).ok_or_else(|| corrupt("cut"))?)
+            .map_err(|e| corrupt(&e.to_string()))?;
         let mut at = filter_end;
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {

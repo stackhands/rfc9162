@@ -699,10 +699,10 @@ fn unpack(slot: &Slot, stored: Vec<u8>) -> io::Result<Vec<u8>> {
             let max_raw = usize::try_from(slot.raw).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "pack record size overflows")
             })?;
-            let raw =
-                miniz_oxide::inflate::decompress_to_vec_with_limit(&stored, max_raw).map_err(
-                    |e| io::Error::new(io::ErrorKind::InvalidData, format!("pack record: {e:?}")),
-                )?;
+            let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(&stored, max_raw)
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("pack record: {e:?}"))
+                })?;
             if raw.len() != max_raw {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
