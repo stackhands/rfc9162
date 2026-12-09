@@ -8,7 +8,7 @@ Each guide shows runnable tasks for installing the crates or using one crate in 
 
 | Guide | Covers |
 |-------+--------|
-| [[file:install.org][Installation]] | Linux, macOS, Windows, and building from a checkout (Rust >= 1.85, crates =0.11.0=) |
+| [[file:install.org][Installation]] | Linux, macOS, Windows, and building from a checkout (Rust >= 1.85, crates =0.12.0=) |
 | [[file:rfc9162.org][rfc9162]] | Flat-tree hashing, rejection checks on bad proofs, empty logs, and RFC 6962 vectors |
 | [[file:rfc9162-tiles.org][rfc9162-tiles]] | Directory stores, single-file =PackStore=, compaction, Ed25519 checkpoints, and witness cosignatures |
 | [[file:rfc9162-log.org][rfc9162-log]] | Sorted runs, ranges, compaction, recovery from an external checkpoint, split logs, and =rfc9162-sidecar= |

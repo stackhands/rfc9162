@@ -1,1 +1,0 @@
-Upgrade `sha2` to `0.11`, `ed25519-dalek` to `3` (`curve25519-dalek` `5.1`, resolving `RUSTSEC-2026-0620`), `miniz_oxide` to `0.9`, and `pkcs8` to `0.11`, updating `rfc9162-sidecar` to decode PEM keys via `SigningKey::from_pkcs8_pem`.

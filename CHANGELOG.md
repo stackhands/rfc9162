@@ -5,6 +5,28 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.12.0 (2026-12-08)
+
+### Features
+
+- `rfc9162-log` seals a caller-supplied record as one canonical JSON line, signs an Ed25519 head over those lines, and finds a record with its inclusion proof.
+  A signing key stored inside the log directory, or reached through a symlink there, is refused.
+  Find answers for a signed head: a record that head covers still proves against it after later records are appended, and a record past the head is refused. Two heads are consistent only when each root is the log prefix it claims to cover.
+
+### Fixes
+
+- Harden `PackStore` (bounded DEFLATE inflation against zip-bomb OOM, unique crash-safe compaction temp files with cleanup, poison-safe mutex locking, overflow-safe length decoding), make `Writer::append_batch` commit in-memory frontier/manifest state atomically only after `tree_state` persists, reject empty file paths in `PosixStore` and leading `+` in C2SP/tree-state sizes, switch read-only `rfc9162-sidecar` subcommands (`verify`, `prove`, `history`, `tree`, `diff`, `blob`) to `PackStore::open_read` with strict argument checks and stdout error propagation, and fail `publish.yml` when Trusted Publishing authentication fails.
+- Update `serde_json` in `Cargo.lock` past `1.0.157` to resolve RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+### Documentation
+
+- The install lines in the README and the Windows install page pin version 0.11.0, the latest release.
+
+### Miscellaneous
+
+- Upgrade `sha2` to `0.11`, `ed25519-dalek` to `3` (`curve25519-dalek` `5.1`, resolving `RUSTSEC-2026-0620`), `miniz_oxide` to `0.9`, and `pkcs8` to `0.11`, updating `rfc9162-sidecar` to decode PEM keys via `SigningKey::from_pkcs8_pem`.
+
+
 ## 0.11.0 (2026-11-17)
 
 ### Features

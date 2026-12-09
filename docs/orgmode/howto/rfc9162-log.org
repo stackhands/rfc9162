@@ -95,7 +95,7 @@ Output:
 ** Run rfc9162-sidecar from a shell
 
 =rfc9162-sidecar= stores its single-file pack at =DIR/.sidecar/pack=.
-Install with =cargo install rfc9162-log --version 0.11.0 --locked= or run from a checkout:
+Install with =cargo install rfc9162-log --version 0.12.0 --locked= or run from a checkout:
 
 #+begin_src bash
 cargo run -q -p rfc9162-log --bin rfc9162-sidecar -- init --dir demo

@@ -12,7 +12,7 @@
        <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
        <div>
          <p class="sh-hero-name">rfc9162</p>
-         <p class="sh-hero-sub">v0.11.0 · Append-only RFC 9162 Merkle logs, C2SP tlog-tiles, and signed checkpoints</p>
+         <p class="sh-hero-sub">v0.12.0 · Append-only RFC 9162 Merkle logs, C2SP tlog-tiles, and signed checkpoints</p>
        </div>
      </div>
      <p class="sh-hero-tagline">Three Rust crates and the <code>rfc9162-sidecar</code> binary for tamper-evident, append-only software provenance logs on plain directories or single pack files -- with zero external server daemon.</p>
@@ -27,12 +27,12 @@
    </div>
 #+end_export
 
-rfc9162 provides three version-locked Rust crates (=0.11.0=) and the =rfc9162-sidecar= CLI for append-only Merkle logs hashed according to [[https://www.rfc-editor.org/rfc/rfc9162][RFC 9162]] (Certificate Transparency Version 2.0).
+rfc9162 provides three version-locked Rust crates (=0.12.0=) and the =rfc9162-sidecar= CLI for append-only Merkle logs hashed according to [[https://www.rfc-editor.org/rfc/rfc9162][RFC 9162]] (Certificate Transparency Version 2.0).
 A signed tree head binds a signer to one size and one root; any reader can verify inclusion of an individual record and append-only consistency between two heads offline.
 
 #+begin_src bash
-cargo add rfc9162@0.11.0 rfc9162-tiles@0.11.0 rfc9162-log@0.11.0
-cargo install rfc9162-log --version 0.11.0 --locked    # installs rfc9162-sidecar
+cargo add rfc9162@0.12.0 rfc9162-tiles@0.12.0 rfc9162-log@0.12.0
+cargo install rfc9162-log --version 0.12.0 --locked    # installs rfc9162-sidecar
 #+end_src
 
 ** Why rfc9162 over flat logs, Git history, and centralized transparency servers

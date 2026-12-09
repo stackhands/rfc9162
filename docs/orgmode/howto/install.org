@@ -5,17 +5,17 @@
 * Installation
 
 All three crates require Rust 1.85 or newer (=rust-version = "1.85"= in the workspace manifest; =rust-toolchain.toml= pins 1.97.1 for repository development).
-The published crates release together at version =0.11.0=; always pin the same version of =rfc9162=, =rfc9162-tiles=, and =rfc9162-log=.
+The published crates release together at version =0.12.0=; always pin the same version of =rfc9162=, =rfc9162-tiles=, and =rfc9162-log=.
 
 ** Add the crates and sidecar binary
 
 #+begin_src bash
-cargo add rfc9162@0.11.0
-cargo add rfc9162-tiles@0.11.0
-cargo add rfc9162-log@0.11.0
+cargo add rfc9162@0.12.0
+cargo add rfc9162-tiles@0.12.0
+cargo add rfc9162-log@0.12.0
 
 # Install the rfc9162-sidecar CLI binary
-cargo install rfc9162-log --version 0.11.0 --locked
+cargo install rfc9162-log --version 0.12.0 --locked
 #+end_src
 
 Running =rfc9162-sidecar= with no arguments exits with status 2 and prints usage without creating a pack:

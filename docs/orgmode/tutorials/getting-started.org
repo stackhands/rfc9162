@@ -14,7 +14,7 @@ Install Rust (>= 1.85) from [[file:../howto/install.org][Installation]] and veri
 rustc --version
 cargo new ct-log
 cd ct-log
-cargo add rfc9162@0.11.0
+cargo add rfc9162@0.12.0
 #+end_src
 
 Replace =src/main.rs= with the steps below and run =cargo run=.
