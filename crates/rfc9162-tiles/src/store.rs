@@ -111,6 +111,16 @@ impl PosixStore {
         &self.root
     }
 
+    fn resolve_file(&self, path: &str) -> io::Result<PathBuf> {
+        if path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store path is empty",
+            ));
+        }
+        self.resolve(path)
+    }
+
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
         if path.is_empty() {
             return Ok(self.root.clone());
@@ -177,7 +187,7 @@ impl PosixStore {
 
 impl TileStore for PosixStore {
     fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.resolve(path)?) {
+        match fs::read(self.resolve_file(path)?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -185,18 +195,21 @@ impl TileStore for PosixStore {
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let target = self.resolve(path)?;
+        let target = self.resolve_file(path)?;
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
         fs::create_dir_all(parent)?;
         let temp = self.write_temp(bytes)?;
-        fs::rename(&temp, &target)?;
+        if let Err(e) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
         Self::sync_dir(parent)
     }
 
     fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
-        let target = self.resolve(path)?;
+        let target = self.resolve_file(path)?;
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
@@ -217,7 +230,7 @@ impl TileStore for PosixStore {
     }
 
     fn delete(&self, path: &str) -> io::Result<bool> {
-        let target = self.resolve(path)?;
+        let target = self.resolve_file(path)?;
         match fs::remove_file(&target) {
             Ok(()) => {
                 if let Some(parent) = target.parent() {
@@ -231,8 +244,8 @@ impl TileStore for PosixStore {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let source = self.resolve(from)?;
-        let target = self.resolve(to)?;
+        let source = self.resolve_file(from)?;
+        let target = self.resolve_file(to)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -263,7 +276,7 @@ impl TileStore for PosixStore {
     }
 
     fn exists(&self, path: &str) -> io::Result<bool> {
-        Ok(self.resolve(path)?.is_file())
+        Ok(self.resolve_file(path)?.is_file())
     }
 }
 
@@ -281,10 +294,21 @@ impl MemoryStore {
         Self::default()
     }
 
+    fn lock_files(&self) -> io::Result<std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>>> {
+        self.files
+            .lock()
+            .map_err(|_| io::Error::other("memory store mutex poisoned"))
+    }
+
     /// Bytes stored, over every file.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.files.lock().unwrap().values().map(Vec::len).sum()
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     /// Bytes stored under `prefix`.
@@ -292,7 +316,7 @@ impl MemoryStore {
     pub fn bytes_under(&self, prefix: &str) -> usize {
         self.files
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(k, _)| under(k, prefix))
             .map(|(_, v)| v.len())
@@ -309,19 +333,16 @@ fn under(path: &str, prefix: &str) -> bool {
 
 impl TileStore for MemoryStore {
     fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.files.lock().unwrap().get(path).cloned())
+        Ok(self.lock_files()?.get(path).cloned())
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), bytes.to_vec());
+        self.lock_files()?.insert(path.to_string(), bytes.to_vec());
         Ok(())
     }
 
     fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
-        let mut files = self.files.lock().unwrap();
+        let mut files = self.lock_files()?;
         if files.contains_key(path) {
             return Ok(false);
         }
@@ -330,11 +351,11 @@ impl TileStore for MemoryStore {
     }
 
     fn delete(&self, path: &str) -> io::Result<bool> {
-        Ok(self.files.lock().unwrap().remove(path).is_some())
+        Ok(self.lock_files()?.remove(path).is_some())
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let mut files = self.files.lock().unwrap();
+        let mut files = self.lock_files()?;
         let bytes = files
             .remove(from)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, from.to_string()))?;
@@ -344,9 +365,7 @@ impl TileStore for MemoryStore {
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
         Ok(self
-            .files
-            .lock()
-            .unwrap()
+            .lock_files()?
             .keys()
             .filter(|k| under(k, prefix))
             .cloned()
@@ -391,5 +410,24 @@ mod tests {
         for path in &taken {
             assert_eq!(fs::read(path).unwrap(), b"left behind");
         }
+    }
+
+    #[test]
+    fn empty_file_path_is_rejected_while_empty_list_prefix_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PosixStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.get("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.put("", b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.exists("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(store.list("").unwrap().is_empty());
     }
 }

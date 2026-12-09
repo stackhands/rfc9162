@@ -50,13 +50,23 @@ impl TreeState {
     /// The state in its two-line text.
     pub fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines();
-        let size = lines
-            .next()
-            .and_then(|l| l.parse::<u64>().ok())
-            .ok_or_else(|| Error::Corrupt {
+        let size_line = lines.next().ok_or_else(|| Error::Corrupt {
+            path: TREE_STATE.to_string(),
+            reason: "first line is not a size".to_string(),
+        })?;
+        if size_line.is_empty()
+            || !size_line.bytes().all(|b| b.is_ascii_digit())
+            || (size_line != "0" && size_line.starts_with('0'))
+        {
+            return Err(Error::Corrupt {
                 path: TREE_STATE.to_string(),
                 reason: "first line is not a size".to_string(),
-            })?;
+            });
+        }
+        let size = size_line.parse::<u64>().map_err(|_| Error::Corrupt {
+            path: TREE_STATE.to_string(),
+            reason: "first line is not a size".to_string(),
+        })?;
         let root = lines
             .next()
             .and_then(rfc9162::from_hex)
@@ -203,18 +213,19 @@ impl<S: TileStore> Writer<S> {
         if entries.is_empty() {
             return Ok(start..start);
         }
+        let mut frontier = self.frontier.clone();
+        let mut partial = self.partial.clone();
         let mut completed: Vec<(Tile, Vec<Hash>)> = Vec::new();
         let mut sealed: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
         for entry in entries {
-            self.frontier
-                .push(rfc9162::leaf_hash(&entry), &mut completed);
-            self.partial.push(entry);
-            if self.partial.len() as u64 == TILE_WIDTH {
-                let index = self.frontier.size() / TILE_WIDTH - 1;
-                sealed.push((index, std::mem::take(&mut self.partial)));
+            frontier.push(rfc9162::leaf_hash(&entry), &mut completed);
+            partial.push(entry);
+            if partial.len() as u64 == TILE_WIDTH {
+                let index = frontier.size() / TILE_WIDTH - 1;
+                sealed.push((index, std::mem::take(&mut partial)));
             }
         }
-        let end = self.frontier.size();
+        let end = frontier.size();
         let layout = Layout::new(end);
 
         for (index, bundle) in &sealed {
@@ -223,20 +234,39 @@ impl<S: TileStore> Writer<S> {
                 &encode_bundle(bundle)?,
             )?;
         }
-        if !self.partial.is_empty() {
+        if !partial.is_empty() {
             self.store.put(
                 &entries_path(layout.full_bundles(), layout.partial_bundle_width()),
-                &encode_bundle(&self.partial)?,
+                &encode_bundle(&partial)?,
             )?;
         }
         for (tile, hashes) in &completed {
             self.store.put(&tile.path(), &encode_tile(hashes))?;
         }
-        for (tile, hashes) in self.frontier.partial_tiles() {
+        for (tile, hashes) in frontier.partial_tiles() {
             self.store.put(&tile.path(), &encode_tile(hashes))?;
         }
-        self.seal(&sealed)?;
-        self.tree_state().write(&self.store)?;
+        let mut manifest = self.manifest.clone();
+        if !sealed.is_empty() {
+            for (index, bundle) in &sealed {
+                let sidecar = Sidecar::build(bundle, &self.keys)?;
+                let bytes = sidecar.to_bytes()?;
+                self.store.put(&index_path(*index), &bytes)?;
+                manifest
+                    .bundles
+                    .push(Manifest::row(*index, &sidecar, &bytes));
+            }
+            manifest.write(&self.store)?;
+        }
+        let next_state = TreeState {
+            size: end,
+            root: frontier.root(),
+        };
+        next_state.write(&self.store)?;
+
+        self.frontier = frontier;
+        self.partial = partial;
+        self.manifest = manifest;
 
         // Older partials of a tile that is full are covered by the full tile and
         // the tree state, so nothing needs them; the narrower partials of the
@@ -262,23 +292,6 @@ impl<S: TileStore> Writer<S> {
             self.remove_partials_but(&full.path(), &tile.path())?;
         }
         Ok(start..end)
-    }
-
-    /// Writes the sidecar of each sealed bundle, then the manifest with their
-    /// rows.
-    fn seal(&mut self, sealed: &[(u64, Vec<Vec<u8>>)]) -> Result<()> {
-        if sealed.is_empty() {
-            return Ok(());
-        }
-        for (index, bundle) in sealed {
-            let sidecar = Sidecar::build(bundle, &self.keys)?;
-            let bytes = sidecar.to_bytes()?;
-            self.store.put(&index_path(*index), &bytes)?;
-            self.manifest
-                .bundles
-                .push(Manifest::row(*index, &sidecar, &bytes));
-        }
-        self.manifest.write(&self.store)
     }
 
     /// The manifest over the sealed bundles.
