@@ -30,7 +30,9 @@ jobs:
             echo "Cargo.toml says $crate and the tag says $TAG" >&2
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       # rfc9162-tiles requires rfc9162 at this version and rfc9162-log
