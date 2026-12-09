@@ -259,7 +259,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rfc9162"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "sha2",
 ]
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "rfc9162-log"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ed25519-dalek",
  "rfc9162",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "rfc9162-tiles"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ed25519-dalek",
  "miniz_oxide",

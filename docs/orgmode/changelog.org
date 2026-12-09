@@ -7,6 +7,12 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.12.0 (2026-12-08)
+
+- *Features:* Added canonical JSON record sealing, Ed25519 signed heads, and head-scoped inclusion and consistency proofs in =rfc9162-log=, refusing signing keys stored inside or symlinked through the log directory.
+- *Fixes:* Hardened =PackStore= (bounded DEFLATE inflation, crash-safe compaction temp files, poison-safe locking, overflow-safe length decoding), made =Writer::append_batch= commit in-memory frontier/manifest state atomically after =tree_state= persists, rejected empty paths in =PosixStore= and leading =+= in C2SP/tree-state sizes, switched read-only =rfc9162-sidecar= commands to =PackStore::open_read= with strict argument checks, and updated =serde_json= past =1.0.157= for RUSTSEC-2026-0649/0650.
+- *Dependencies & CI:* Upgraded =sha2= to =0.11=, =ed25519-dalek= to =3= (=curve25519-dalek= =5.1=, resolving RUSTSEC-2026-0620), =miniz_oxide= to =0.9=, and =pkcs8= to =0.11=, and failed =publish.yml= when Trusted Publishing authentication fails.
+
 ** 0.11.0 (2026-11-17)
 
 - *Features:* Added =rfc9162-sidecar prove= (standalone checkpoint + inclusion proof JSON) and =verify-proof= (offline verification with optional =--blob-file= digest check), plus =rfc9162-sidecar verify= for offline checkpoint and inclusion verification.
