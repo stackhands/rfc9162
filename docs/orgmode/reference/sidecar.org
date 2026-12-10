@@ -5,7 +5,9 @@
 * rfc9162-sidecar
 
 CLI binary shipped with =rfc9162-log= (rustdoc: [[file:../api/rfc9162_sidecar/index.html][rfc9162_sidecar]]).
-Each subcommand taking =--dir DIR= opens =DIR/.sidecar/pack= under the writer lock and prints one line per result.
+=init=, =sync=, =snapshot= and =include= open =DIR/.sidecar/pack= under the writer lock, creating it when absent.
+=history=, =tree=, =diff=, =blob=, =verify= and =prove= open it read-only, without a lock: on a =DIR= with no pack they fail with status 1 and create nothing.
+Each prints one line per result, except =prove=, which prints a JSON object.
 =verify-proof= reads a standalone proof file without opening any pack.
 
 ** Exit status
@@ -46,12 +48,12 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 | =sync= | One =added=, =changed=, or =deleted= line per path, then summary line with entry range and size |
 | =snapshot= | =snapshot ORIGIN size SIZE root HEX= (seals unsealed tail and signs checkpoint) |
 | =history= | Tab-separated lines oldest first: =INDEX  put  PATH  BLOBHEX  SIZE= (deletes omit blob/size) |
-| =tree= | Tab-separated live paths at =SIZE= (or current size if omitted) |
+| =tree= | One line per live path at =SIZE= (or current size if omitted), sorted by path, with tab-separated fields =PATH INDEX BLOBHEX SIZE=: the index of the entry that last recorded the path, the blob digest or =-= when there is none, and the size or =0= when there is none |
 | =diff= | Changes with index in =FROM..TO= (=TO= clamped to current size; skips manifest entries) |
 | =blob= | Raw bytes of blob =HEX= on stdout or =--out FILE= |
-| =include= | =included PATH at INDEX= (verifies child note and refuses regressions or equivocation) |
+| =include= | =included PATH at INDEX= (verifies child note and refuses regressions or equivocation; a child note whose origin differs from the origin of the last note logged under =PATH= is refused) |
 | =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=; adds inclusion check when =--path= is given |
-| =prove= | Self-contained JSON proof carrying checkpoint note, entry bytes, hex inclusion path, and blob hash |
+| =prove= | Self-contained JSON proof with the keys =checkpoint= (signed note text), =entry= (entry bytes as text), =inclusion= (hex hashes of the inclusion path), =index= (entry index), =op= (=put=, =delete= or =checkpoint=), =origin= (origin of the checkpoint), =path=, =root= (checkpoint root, hex), =size= (checkpoint size), and =blob= (blob digest, hex; present when the entry has one) |
 | =verify-proof= | =verified proof PATH index INDEX size SIZE root HEX by N trusted key(s)= (checks optional =--blob-file= SHA-256) |
 
 See [[file:../howto/rfc9162-log.org][rfc9162-log how-to]] for a complete shell transcript.

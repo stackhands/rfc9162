@@ -1,0 +1,1 @@
+The sidecar reference now says which commands open the pack for writing and which read-only, gives the tree line fields, the keys of the prove JSON, and the include refusal of a child note with another origin; a test pins that verify and prove create nothing.
