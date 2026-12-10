@@ -277,6 +277,33 @@ fn a_command_line_it_does_not_take_is_status_2_and_opens_nothing() {
 }
 
 #[test]
+fn verify_and_prove_open_read_only_and_create_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("typo");
+    let bare = dir.path().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    let trusted = Signer::new("example.org/etc", SigningKey::from_bytes(&[6u8; 32]))
+        .unwrap()
+        .verifier()
+        .to_text();
+    for target in [&missing, &bare] {
+        let t = target.to_str().unwrap();
+        for args in [
+            vec!["verify", "--dir", t, "--trusted", trusted.as_str()],
+            vec!["prove", "--dir", t, "--path", "hosts"],
+        ] {
+            let output = cli(&args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(
+                !target.join(".sidecar").exists(),
+                "{args:?} created {t}/.sidecar"
+            );
+        }
+    }
+    assert!(!missing.exists(), "verify or prove created the directory");
+}
+
+#[test]
 fn prove_writes_a_proof_that_survives_a_later_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("etc");
