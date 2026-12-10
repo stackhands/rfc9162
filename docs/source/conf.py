@@ -164,3 +164,6 @@ def _edit_link(app, pagename, templatename, context, doctree):
 
 def setup(app):
     app.connect("html-page-context", _edit_link)
+
+# Meta descriptions and theme-aware figures (docs/source/_ext/stackhands_a11y.py).
+extensions.append("stackhands_a11y")
