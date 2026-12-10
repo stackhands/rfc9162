@@ -29,7 +29,7 @@ dl.zig.error > dt.sig {
   padding: 1.35rem 1.45rem 1.2rem;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--sy-c-link, #0f766e) 28%, transparent);
-  background: color-mix(in srgb, var(--sy-c-link, #0f766e) 7%, var(--sy-c-bg-weak, #f8fafc));
+  background: color-mix(in srgb, var(--sy-c-link, #0f766e) 7%, var(--sy-c-background, #fff));
 }
 
 .sh-hero-brand {
@@ -91,6 +91,7 @@ dl.zig.error > dt.sig {
   font-family: var(--sy-f-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 0.83rem;
   opacity: 0.88;
+  overflow-wrap: anywhere;
 }
 
 /* Comparison and routing tables: clearer contrast and code legibility. */
@@ -101,4 +102,67 @@ table.docutils th {
 table.docutils td code,
 table.docutils th code {
   word-break: break-word;
+}
+
+/*
+ * Figures. stackhands_a11y.py puts a light and a dark rendering of a drawing
+ * in the page (fig-light, fig-dark) and tags a drawing that has only a light
+ * rendering (sh-figure). The theme script sets html.light or html.dark, also
+ * for the auto mode; the media query covers a page whose script has not run.
+ */
+img.fig-dark {
+  display: none;
+}
+
+html.dark img.fig-light {
+  display: none;
+}
+
+html.dark img.fig-dark {
+  display: inline;
+}
+
+html.dark img.sh-figure {
+  padding: 0.75rem;
+  border-radius: 8px;
+  background: #fff;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not(.light):not(.dark) img.fig-light {
+    display: none;
+  }
+
+  html:not(.light):not(.dark) img.fig-dark {
+    display: inline;
+  }
+
+  html:not(.light):not(.dark) img.sh-figure {
+    padding: 0.75rem;
+    border-radius: 8px;
+    background: #fff;
+  }
+}
+
+/* A wide drawing keeps its size on a phone and scrolls inside its figure. */
+@media (max-width: 640px) {
+  figure:has(> img.fig-light, > img.sh-figure) {
+    overflow-x: auto;
+  }
+
+  img.fig-light,
+  img.fig-dark,
+  img.sh-figure {
+    max-width: none;
+  }
+}
+
+/* Keyboard focus: the theme leaves the search fields without a ring. */
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible,
+.searchbox input:focus-visible,
+.searchform input[name="q"]:focus-visible {
+  outline: 2px solid var(--accent-11, #008573);
+  outline-offset: 2px;
 }
