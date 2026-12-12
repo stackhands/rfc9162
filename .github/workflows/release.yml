@@ -27,10 +27,24 @@ jobs:
         run: |
           set -eu
           echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+      # Full history: the ancestry check below needs origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
           persist-credentials: false
+      # A release is cut from reviewed history only. This step catches a tag
+      # pushed on the wrong commit by mistake; a tag on a commit that edits
+      # this file can drop the step, which is what the tag ruleset and the
+      # `release` environment are for (CONTRIBUTING.md).
+      - name: The tagged commit is on main
+        run: |
+          set -eu
+          commit=$(git rev-parse 'HEAD^{commit}')
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::tag $TAG points at $commit, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
+            exit 1
+          fi
       # Both crates are libraries, so the release carries notes and no
       # archives. The packages themselves are on crates.io.
       - name: Release notes from the changelog
