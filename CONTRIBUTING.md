@@ -41,3 +41,6 @@ It does not stop a person with write access who tags a commit carrying its own e
 Repository settings cover that case:
 
 - a tag ruleset on `v*` that restricts who creates, moves or deletes release tags.
+- the `release` environment, which the `release` job of `release.yml` (`contents: write`) and the `publish` job of `publish.yml` (`id-token: write`) run in. The environment has a required reviewer and a deployment rule that admits `v*` tags only, so no workflow copy reaches those permissions without a second person approving the run.
+
+Each of the two jobs waits for an approval of its `release` deployment; approve it after checking the run is for the tag just pushed.

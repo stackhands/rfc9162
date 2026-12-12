@@ -3,8 +3,10 @@ name: release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-  # Writes the release for a tag that already exists, with this workflow and
-  # the tag's own source. The tag is not moved.
+  # Writes the release for a tag that already exists, with the tag's own
+  # source. The tag is not moved. The `release` environment admits v* tag
+  # refs only, so start the run from a tag:
+  # gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
   workflow_dispatch:
     inputs:
       tag:
@@ -22,6 +24,10 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The job that writes the release runs in the `release` environment: its
+    # required reviewer and tag rule are repository settings, outside the
+    # reach of a workflow file edited on the tagged commit.
+    environment: release
     steps:
       - name: The tag names a release
         run: |

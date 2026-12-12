@@ -12,6 +12,9 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The job that receives the crates.io token runs in the `release`
+    # environment, behind its required reviewer and tag rule.
+    environment: release
     permissions:
       contents: read
       id-token: write
