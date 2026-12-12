@@ -1,9 +1,11 @@
 name: publish
 
+# The only trigger is a v* tag: the job that asks crates.io for a token
+# never runs from a branch. A run that failed part way is started again
+# with "Re-run jobs" on that run.
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ jobs:
     # The job that receives the crates.io token runs in the `release`
     # environment, behind its required reviewer and tag rule.
     environment: release
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       id-token: write
@@ -36,7 +39,6 @@ jobs:
             exit 1
           fi
       - name: The tag is the crate version
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAG: ${{ github.ref_name }}
         run: |

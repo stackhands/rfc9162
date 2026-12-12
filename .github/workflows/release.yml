@@ -15,7 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -28,6 +28,8 @@ jobs:
     # required reviewer and tag rule are repository settings, outside the
     # reach of a workflow file edited on the tagged commit.
     environment: release
+    permissions:
+      contents: write
     steps:
       - name: The tag names a release
         run: |
