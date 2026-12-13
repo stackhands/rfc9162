@@ -3,8 +3,10 @@ name: release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-  # Writes the release for a tag that already exists, with this workflow and
-  # the tag's own source. The tag is not moved.
+  # Writes the release for a tag that already exists, with the tag's own
+  # source. The tag is not moved. The `release` environment admits v* tag
+  # refs only, so start the run from a tag:
+  # gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
   workflow_dispatch:
     inputs:
       tag:
@@ -13,7 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -22,15 +24,35 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The job that writes the release runs in the `release` environment: its
+    # required reviewer and tag rule are repository settings, outside the
+    # reach of a workflow file edited on the tagged commit.
+    environment: release
+    permissions:
+      contents: write
     steps:
       - name: The tag names a release
         run: |
           set -eu
           echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+      # Full history: the ancestry check below needs origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
           persist-credentials: false
+      # A release is cut from reviewed history only. This step catches a tag
+      # pushed on the wrong commit by mistake; a tag on a commit that edits
+      # this file can drop the step, which is what the tag ruleset and the
+      # `release` environment are for (CONTRIBUTING.md).
+      - name: The tagged commit is on main
+        run: |
+          set -eu
+          commit=$(git rev-parse 'HEAD^{commit}')
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::tag $TAG points at $commit, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
+            exit 1
+          fi
       # Both crates are libraries, so the release carries notes and no
       # archives. The packages themselves are on crates.io.
       - name: Release notes from the changelog

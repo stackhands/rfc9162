@@ -32,3 +32,15 @@ The three crates release together at the workspace version.
 The publish workflow checks that the tag is the workspace version, then publishes `rfc9162`, `rfc9162-tiles` and `rfc9162-log` in that order.
 It takes its token from crates.io Trusted Publishing; while the repository is not configured there, the run says so and the three crates are published by hand, in that order, with `cargo publish --locked -p CRATE` from the tag's checkout.
 The release workflow writes a GitHub release whose notes are that version's changelog section.
+
+### What protects a release
+
+Both workflows start with an ancestry check: the tagged commit must be an ancestor of `main`, or nothing is published.
+The check stops a tag pushed on the wrong commit by mistake.
+It does not stop a person with write access who tags a commit carrying its own edited workflow: the workflow that runs is the one in the tagged commit, and that copy can drop the check.
+Repository settings cover that case:
+
+- a tag ruleset on `v*` that restricts who creates, moves or deletes release tags.
+- the `release` environment, which the `release` job of `release.yml` (`contents: write`) and the `publish` job of `publish.yml` (`id-token: write`) run in. The environment has a required reviewer and a deployment rule that admits `v*` tags only, so no workflow copy reaches those permissions without a second person approving the run.
+
+Each of the two jobs waits for an approval of its `release` deployment; approve it after checking the run is for the tag just pushed.
