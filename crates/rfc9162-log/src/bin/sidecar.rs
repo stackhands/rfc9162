@@ -402,6 +402,13 @@ fn run(args: &Args) -> Result<(), String> {
                 .get(&format!("blob/{hex}"))
                 .map_err(|e| format!("blob: {e}"))?
                 .ok_or(format!("no blob {hex}"))?;
+            // The name is the content hash. Bytes that do not hash to it are
+            // not the blob, whatever the store says, and are not handed out.
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let got = rfc9162::hex(&digest);
+            if got != *hex {
+                return Err(format!("blob: the bytes stored for {hex} hash to {got}"));
+            }
             match &args.out {
                 Some(file) => std::fs::write(file, &bytes)
                     .map_err(|e| format!("write {}: {e}", file.display()))?,

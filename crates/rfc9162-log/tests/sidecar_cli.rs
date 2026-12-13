@@ -418,3 +418,45 @@ fn prove_writes_a_proof_that_survives_a_later_snapshot() {
         Some(2)
     );
 }
+
+/// A blob is named by its hash. Bytes the pack holds under that name that do
+/// not hash to it are refused, on stdout and with `--out` alike.
+#[test]
+fn blob_refuses_bytes_that_do_not_hash_to_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(&project).unwrap();
+    let p = project.to_str().unwrap();
+    write(&project, "hosts", b"127.0.0.1 localhost\n");
+    ok(&cli(&["sync", "--dir", p]));
+    let history = ok(&cli(&["history", "--dir", p, "hosts"]));
+    let blob = history
+        .lines()
+        .next()
+        .and_then(|line| line.split('\t').nth(3))
+        .expect("a put line with a blob");
+    assert_eq!(
+        ok(&cli(&["blob", "--dir", p, blob])),
+        "127.0.0.1 localhost\n"
+    );
+
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        store
+            .put(&format!("blob/{blob}"), b"10.0.0.1 localhost\n")
+            .unwrap();
+    }
+
+    let output = cli(&["blob", "--dir", p, blob]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("hash to"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = dir.path().join("hosts.out");
+    let output = cli(&["blob", "--dir", p, blob, "--out", out.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!out.exists(), "a blob that failed its hash was written");
+}
