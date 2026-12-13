@@ -4,7 +4,7 @@
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
-use rfc9162_tiles::{PackStore, Signer, TileStore};
+use rfc9162_tiles::{Manifest, PackStore, Signer, TileStore};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -536,4 +536,75 @@ fn verify_prints_nothing_when_a_check_fails() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The tile sidecars and their manifest are not in the tree a checkpoint
+/// signs. A manifest row edited so a sealed bundle is passed over must not
+/// make verify or prove answer with an older entry for the path: both find
+/// the entry through the runs the log records, which the checkpoint covers.
+#[test]
+fn verify_and_prove_find_the_latest_entry_whatever_the_tile_manifest_says() {
+    let (_dir, project, key, trusted) = snapshotted(12, "example.org/etc");
+    let p = project.to_str().unwrap();
+    // `a-target` sorts first, so it is the first entry of each batch: 2 and
+    // then 303. Each batch is over 256 entries, so the tiles seal two
+    // bundles, the earlier `a-target` in the first and the later in the
+    // second.
+    write(&project, "a-target", b"first\n");
+    for i in 0..300 {
+        write(&project, &format!("f{i:03}"), format!("f{i}\n").as_bytes());
+    }
+    let first = ok(&cli(&["sync", "--dir", p]));
+    assert!(first.contains("entries 2..303; size 303"), "{first}");
+    write(&project, "a-target", b"second\n");
+    for i in 0..300 {
+        write(&project, &format!("g{i:03}"), format!("g{i}\n").as_bytes());
+    }
+    let second = ok(&cli(&["sync", "--dir", p]));
+    assert!(second.contains("entries 303..604; size 604"), "{second}");
+    ok(&cli(&[
+        "snapshot",
+        "--dir",
+        p,
+        "--key",
+        key.to_str().unwrap(),
+        "--origin",
+        "example.org/etc",
+    ]));
+
+    let verify = |p: &str| {
+        ok(&cli(&[
+            "verify",
+            "--dir",
+            p,
+            "--trusted",
+            trusted.as_str(),
+            "--path",
+            "a-target",
+        ]))
+    };
+    let honest = verify(p);
+    assert!(
+        honest.contains("verified inclusion a-target index 303 op put"),
+        "{honest}"
+    );
+
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        let mut manifest = Manifest::read(&store).unwrap();
+        assert!(manifest.bundles.len() >= 2, "{}", manifest.bundles.len());
+        // No hex key sorts at or after "g": the second bundle is never a
+        // candidate again.
+        manifest.bundles[1].min = "g".to_string();
+        manifest.write(&store).unwrap();
+    }
+
+    let after = verify(p);
+    assert!(
+        after.contains("verified inclusion a-target index 303 op put"),
+        "{after}"
+    );
+    let proof: serde_json::Value =
+        serde_json::from_str(&ok(&cli(&["prove", "--dir", p, "--path", "a-target"]))).unwrap();
+    assert_eq!(proof["index"], 303);
 }

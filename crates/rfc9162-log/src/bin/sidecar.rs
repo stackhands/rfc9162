@@ -320,6 +320,22 @@ fn read_diff(store: &PackStore, from: u64, to: Option<u64>) -> Result<Vec<(u64, 
     Ok(out)
 }
 
+/// Log indices of the entries carrying `key`, ascending, found through the
+/// runs the log records as entries of its own. The tree the checkpoint signs
+/// covers those runs, and a run withheld or cut short is an error, so the
+/// answer is every entry or none: the tile sidecars and their manifest, which
+/// no checkpoint signs, cannot hide a later entry behind an earlier one.
+fn logged_hits(index: &Index<&PackStore>, key: &[u8]) -> Result<Vec<u64>, rfc9162_log::Error> {
+    let mut hits: Vec<u64> = index
+        .find(key)?
+        .into_iter()
+        .map(|located| located.entry.index)
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    Ok(hits)
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let dir = args.dir.as_path();
     let out = io::stdout();
@@ -517,13 +533,12 @@ fn prove(dir: &Path, path: &str, index: Option<u64>, out: &mut impl Write) -> Re
     let note = Note::parse(&checkpoint_text).map_err(|e| format!("prove: note: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("prove: checkpoint: {e}"))?;
-    let keys = sidecar_keys();
-    let reader = Reader::at(&store, checkpoint.size, checkpoint.root, tiles_keys(&keys))
-        .map_err(|e| format!("prove: open reader at checkpoint: {e}"))?;
-    let key = format!("path={path}");
-    let hits = reader
-        .find(key.as_bytes())
+    let index_view = Index::at(&store, checkpoint.size, checkpoint.root, sidecar_keys())
         .map_err(|e| format!("prove: find {path}: {e}"))?;
+    let reader = index_view.reader();
+    let key = format!("path={path}");
+    let hits =
+        logged_hits(&index_view, key.as_bytes()).map_err(|e| format!("prove: find {path}: {e}"))?;
     let index = match index {
         Some(index) => {
             if !hits.contains(&index) {
@@ -755,12 +770,11 @@ fn verify(
     )];
 
     if let Some(path) = path {
-        let keys = sidecar_keys();
-        let reader = Reader::at(&store, checkpoint.size, checkpoint.root, tiles_keys(&keys))
-            .map_err(|e| format!("verify: open reader at checkpoint: {e}"))?;
+        let index_view = Index::at(&store, checkpoint.size, checkpoint.root, sidecar_keys())
+            .map_err(|e| format!("verify: find {path}: {e}"))?;
+        let reader = index_view.reader();
         let key = format!("path={path}");
-        let hits = reader
-            .find(key.as_bytes())
+        let hits = logged_hits(&index_view, key.as_bytes())
             .map_err(|e| format!("verify: find {path}: {e}"))?;
         let index = hits.last().copied().ok_or(format!(
             "verify: no entry for {path} at checkpoint size {}",
