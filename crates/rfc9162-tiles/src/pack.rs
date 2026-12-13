@@ -871,7 +871,10 @@ fn parse_index(body: &[u8], first: u64) -> Option<(u64, Vec<(String, Slot)>)> {
         let stop = slot
             .offset
             .checked_add(u64::from(slot.stored) + DIGEST_LEN as u64)?;
-        if slot.start < first || slot.offset < slot.start + HEAD_LEN as u64 || stop > covered {
+        // The offsets are bytes of the file: a sum that does not fit in a
+        // u64 is a slot outside any pack, refused like one out of bounds.
+        let body_from = slot.start.checked_add(HEAD_LEN as u64)?;
+        if slot.start < first || slot.offset < body_from || stop > covered {
             return None;
         }
         slots.push((path, slot));
@@ -1130,6 +1133,39 @@ mod tests {
         for i in 0..6 {
             assert_eq!(reader.get(&format!("p/{i}")).unwrap(), Some(body(i)));
         }
+    }
+
+    #[test]
+    fn an_index_slot_whose_start_does_not_fit_is_refused_without_overflow() {
+        let mut live = BTreeMap::new();
+        live.insert(
+            "p".to_string(),
+            Slot {
+                start: u64::MAX - 3,
+                offset: 64,
+                stored: 1,
+                raw: 1,
+                codec: CODEC_RAW,
+            },
+        );
+        let record = encode_index(1024, &live).unwrap();
+        let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
+        assert!(parse_index(body, 32).is_none());
+
+        // The same table with the slot inside the covered region parses.
+        live.insert(
+            "p".to_string(),
+            Slot {
+                start: 40,
+                offset: 64,
+                stored: 1,
+                raw: 1,
+                codec: CODEC_RAW,
+            },
+        );
+        let record = encode_index(1024, &live).unwrap();
+        let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
+        assert_eq!(parse_index(body, 32).unwrap().1.len(), 1);
     }
 
     #[test]
