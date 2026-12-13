@@ -1,1 +1,0 @@
-`rfc9162-sidecar include` refuses a child checkpoint whose origin is not the name of a trusted key that signed it, the rule `verify` and `verify-proof` apply. Under a key shared by two child logs, the checkpoint of one with its signature line renamed was logged as the other's first checkpoint.

@@ -1,1 +1,0 @@
-`rfc9162-sidecar blob HEX` checks that the bytes the pack holds hash to `HEX` before writing them to stdout or `--out`, and exits 1 when they do not. It used the store's answer as given, so a pack edited outside the tool handed out other bytes under a trusted name with status 0.

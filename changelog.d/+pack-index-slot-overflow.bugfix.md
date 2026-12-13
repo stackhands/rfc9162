@@ -1,1 +1,0 @@
-A pack index whose slot start does not fit in a `u64` once the record head is added is refused as unusable, and the pack opens by reading every record. The unchecked sum overflowed: a panic in a build with overflow checks, and without them a slot outside the covered region taken as valid.

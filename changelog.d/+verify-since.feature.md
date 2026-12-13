@@ -1,1 +1,0 @@
-`rfc9162-sidecar verify --since NOTE_FILE` checks that the pack's checkpoint extends a checkpoint the caller saw before: the same origin, and the same root at the same size or a larger tree whose consistency proof verifies. An older checkpoint is as validly signed as the newest, so without it a pack rolled back to an earlier snapshot verified with status 0.

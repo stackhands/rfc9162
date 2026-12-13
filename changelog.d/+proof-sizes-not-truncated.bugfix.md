@@ -1,1 +1,0 @@
-`rfc9162-sidecar verify` and `verify-proof` refuse a tree size or index that does not fit in `usize` instead of truncating it. On a 32-bit target a proof for index `2^32 + i` of a tree of `2^32 + n` leaves was checked as index `i` of `n`.
