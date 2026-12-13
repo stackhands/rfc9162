@@ -746,3 +746,65 @@ fn verify_since_refuses_a_rollback_and_a_fork() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// include holds a child checkpoint to the rule verify applies: its origin
+/// is the name of a trusted key that signed it. A child signed under its own
+/// origin is included; the checkpoint of another log under the same key,
+/// with its signature line renamed, is not.
+#[test]
+fn include_refuses_a_child_checkpoint_for_another_origin_under_a_shared_key() {
+    let (dir, child, _key, stack_line) = snapshotted(15, "example.org/stack");
+    let note_of = |project: &Path, name: &str, rename: Option<&rfc9162_tiles::Verifier>| {
+        let store = PackStore::open_read(project.join(".sidecar/pack")).unwrap();
+        let text = String::from_utf8(store.get("checkpoint").unwrap().unwrap()).unwrap();
+        let mut note = Note::parse(&text).unwrap();
+        if let Some(key) = rename {
+            note.signatures[0].name = key.name().to_string();
+            note.signatures[0].key_id = key.key_id();
+        }
+        let file = dir.path().join(name);
+        std::fs::write(&file, note.to_text()).unwrap();
+        file
+    };
+    let site = dir.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let s = site.to_str().unwrap();
+    ok(&cli(&["init", "--dir", s]));
+
+    let honest = note_of(&child, "stack.note", None);
+    let included = ok(&cli(&[
+        "include",
+        "--dir",
+        s,
+        "stacks/2026",
+        "--note",
+        honest.to_str().unwrap(),
+        "--trusted",
+        stack_line.as_str(),
+    ]));
+    assert_eq!(included, "included stacks/2026 at 0\n");
+
+    let (_other_dir, other, _other_key, _) = snapshotted(15, "example.org/other");
+    let stack_key = Signer::new("example.org/stack", SigningKey::from_bytes(&[15u8; 32]))
+        .unwrap()
+        .verifier();
+    let renamed = note_of(&other, "renamed.note", Some(&stack_key));
+    let output = cli(&[
+        "include",
+        "--dir",
+        s,
+        "stacks/other",
+        "--note",
+        renamed.to_str().unwrap(),
+        "--trusted",
+        stack_line.as_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("checkpoint is for example.org/other"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(ok(&cli(&["history", "--dir", s, "stacks/other"])).is_empty());
+}

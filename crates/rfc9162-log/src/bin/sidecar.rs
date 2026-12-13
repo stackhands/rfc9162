@@ -528,6 +528,13 @@ fn run(args: &Args) -> Result<(), String> {
                 .and_then(|mut f| f.read_to_string(&mut text))
                 .map_err(|e| format!("read {}: {e}", note_path.display()))?;
             let note = Note::parse(&text).map_err(|e| format!("note: {e}"))?;
+            // The same rule verify applies: the child's origin is the name
+            // of a trusted key that signed it, so one key shared by two
+            // child logs cannot pass one's checkpoint off as the other's.
+            let signed = checkpoint::verify(&note, trusted).map_err(|e| format!("include: {e}"))?;
+            let child =
+                Checkpoint::parse(&note.text).map_err(|e| format!("include: checkpoint: {e}"))?;
+            signed_for_origin(&signed, &child.origin).map_err(|e| format!("include: {e}"))?;
             let index = sidecar
                 .include_checkpoint(path, &note, trusted, args.meta.clone())
                 .map_err(|e| format!("include: {e}"))?;
