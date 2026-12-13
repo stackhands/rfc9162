@@ -706,10 +706,16 @@ fn verify_proof(
             "verify-proof: inclusion hash {text:?} is not 32 bytes"
         ))?);
     }
+    // The proof functions count in usize. A size or index that does not fit
+    // is refused; cut to the platform's width it would name another tree.
+    let width = |n: u64| {
+        usize::try_from(n)
+            .map_err(|_| format!("verify-proof: {n} does not fit a tree size on this platform"))
+    };
     let proves = rfc9162::verify_inclusion(
         &rfc9162::leaf_hash(entry.as_bytes()),
-        index as usize,
-        size as usize,
+        width(index)?,
+        width(size)?,
         &path_hashes,
         &root_hex,
     );
@@ -892,10 +898,14 @@ fn verify(
             .inclusion(index)
             .map_err(|e| format!("verify: inclusion {index}: {e}"))?
             .ok_or(format!("verify: no inclusion proof for index {index}"))?;
+        let width = |n: u64| {
+            usize::try_from(n)
+                .map_err(|_| format!("verify: {n} does not fit a tree size on this platform"))
+        };
         let proves = rfc9162::verify_inclusion(
             &rfc9162::leaf_hash(&bytes),
-            index as usize,
-            checkpoint.size as usize,
+            width(index)?,
+            width(checkpoint.size)?,
             &inclusion,
             &root_hex,
         );
