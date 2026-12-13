@@ -1,0 +1,1 @@
+A logged run manifest whose count of replaced runs is larger than the entry can hold is refused before memory is reserved for it. The count is four bytes of the entry, and a store that names its own tree state could ask a reader for 32 GiB with one short entry.
