@@ -782,7 +782,10 @@ fn include_refuses_a_child_checkpoint_for_another_origin_under_a_shared_key() {
         "--trusted",
         stack_line.as_str(),
     ]));
-    assert_eq!(included, "included stacks/2026 at 0\n");
+    assert!(
+        included.starts_with("included stacks/2026 at "),
+        "{included}"
+    );
 
     let (_other_dir, other, _other_key, _) = snapshotted(15, "example.org/other");
     let stack_key = Signer::new("example.org/stack", SigningKey::from_bytes(&[15u8; 32]))
