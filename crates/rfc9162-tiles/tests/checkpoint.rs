@@ -319,3 +319,48 @@ fn a_cosignature_verifies_over_the_cosignature_lines() {
         .unwrap()
         .is_empty());
 }
+
+/// A signature line repeated, or a key listed twice, is one signer: the
+/// answers count distinct keys, so a threshold counted on their length is
+/// not met by one key several times over.
+#[test]
+fn a_repeated_line_or_key_counts_once() {
+    let signer = Signer::new("example.com/log", signing_key(5)).unwrap();
+    let witness = Cosigner::new("witness.example/w1", signing_key(6)).unwrap();
+    let checkpoint = Checkpoint::new("example.com/log", 42, [7u8; 32]);
+    let mut note = signer.sign(&checkpoint);
+    witness.cosign(&mut note, 1_679_315_147);
+    witness.cosign(&mut note, 1_679_315_148);
+    let log_line = note.signatures[0].clone();
+    note.signatures.push(log_line);
+    let cosignature = note.signatures[1].clone();
+    note.signatures.push(cosignature);
+    let parsed = Note::parse(&note.to_text()).unwrap();
+    assert_eq!(parsed.signatures.len(), 5);
+
+    let log_key = signer.verifier();
+    assert_eq!(
+        verify(&parsed, std::slice::from_ref(&log_key)).unwrap(),
+        vec![&log_key]
+    );
+    let twice = [signer.verifier(), signer.verifier()];
+    assert_eq!(verify(&parsed, &twice).unwrap().len(), 1);
+
+    let cosigned = verify_cosignatures(&parsed, &[witness.verifier()]).unwrap();
+    assert_eq!(cosigned.len(), 1);
+    assert_eq!(cosigned[0].timestamp, 1_679_315_147);
+    let listed_twice = [witness.verifier(), witness.verifier()];
+    assert_eq!(
+        verify_cosignatures(&parsed, &listed_twice).unwrap().len(),
+        1
+    );
+
+    // A repeated line still has to verify: the copy with a changed byte
+    // fails the note, it is not passed over as a duplicate.
+    let mut changed = parsed.clone();
+    changed.signatures[3].payload[10] ^= 1;
+    assert!(matches!(
+        verify(&changed, std::slice::from_ref(&log_key)),
+        Err(Error::Signature(_))
+    ));
+}

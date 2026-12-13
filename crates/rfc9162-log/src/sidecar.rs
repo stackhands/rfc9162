@@ -405,7 +405,16 @@ impl<S: TileStore> Sidecar<S> {
     /// Every change carries `meta`, and all of them go in one batch after
     /// their blobs. `skip` names entries at the top of `root` that are not
     /// the project's, the sidecar's own directory among them. Symbolic
-    /// links are not followed and not recorded.
+    /// links are not followed and not recorded, and neither is anything
+    /// else that is not a regular file or a directory.
+    ///
+    /// On Unix `root` is opened once and every directory and file under it
+    /// is opened by its name relative to the descriptor of the directory
+    /// that lists it, with `O_NOFOLLOW`. No path is resolved from `root`
+    /// a second time, so a component swapped for a symbolic link while the
+    /// sync runs is an error and never a read of the link's target: bytes
+    /// from outside `root` do not reach the log. `root` itself may be a
+    /// link; it is the caller's own path.
     pub fn sync_dir(
         &mut self,
         root: &Path,
@@ -413,8 +422,6 @@ impl<S: TileStore> Sidecar<S> {
         meta: &BTreeMap<String, String>,
     ) -> Result<Synced, Error> {
         let held = self.tree_at(self.log.size())?;
-        let mut files = Vec::new();
-        walk(root, root, skip, &mut files)?;
         let mut synced = Synced::default();
         let mut lines = Vec::new();
         let store_blobs = |this: &Self, hex: &str, bytes: &[u8]| -> Result<(), Error> {
@@ -426,20 +433,20 @@ impl<S: TileStore> Sidecar<S> {
             Ok(())
         };
         let mut seen = std::collections::BTreeSet::new();
-        for (path, file) in files {
-            let bytes = std::fs::read(&file)?;
+        let this = &*self;
+        let mut record = |path: String, bytes: Vec<u8>| -> Result<(), Error> {
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             let hex = rfc9162::hex(&digest);
             seen.insert(path.clone());
             match held.get(&path) {
                 Some((_, change)) if change.blob.as_deref() == Some(hex.as_str()) => {
                     synced.unchanged += 1;
-                    continue;
+                    return Ok(());
                 }
                 Some(_) => synced.changed.push(path.clone()),
                 None => synced.added.push(path.clone()),
             }
-            store_blobs(self, &hex, &bytes)?;
+            store_blobs(this, &hex, &bytes)?;
             let change = Change {
                 sidecar: 1,
                 op: Op::Put,
@@ -453,7 +460,9 @@ impl<S: TileStore> Sidecar<S> {
             lines.push(
                 serde_json::to_vec(&change).map_err(|_| Error::Tree("change does not encode"))?,
             );
-        }
+            Ok(())
+        };
+        walk(root, skip, &mut record)?;
         for path in held.keys() {
             if !seen.contains(path) {
                 synced.deleted.push(path.clone());
@@ -483,9 +492,118 @@ impl<S: TileStore> Sidecar<S> {
     }
 }
 
+/// What [`walk`] hands each regular file to: its project path and bytes.
+type Visit<'a> = dyn FnMut(String, Vec<u8>) -> Result<(), Error> + 'a;
+
+/// Every regular file under `root`, in path order, with the bytes read
+/// through a descriptor opened without following a link. Entries named in
+/// `skip` at the top level are left out.
+#[cfg(unix)]
+fn walk(root: &Path, skip: &[&str], visit: &mut Visit<'_>) -> Result<(), Error> {
+    use rustix::fs::{open, Mode, OFlags};
+    let top = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    walk_dir(&top, "", Some(skip), visit)
+}
+
+/// The files of one open directory. A name is looked at and opened relative
+/// to `dir`, never by a path from the root: `fstatat` without following
+/// says what the name is, `openat` with `O_NOFOLLOW` opens it, and `fstat`
+/// on the descriptor has to agree it is a regular file before a byte is
+/// read. A name that turned into a link in between fails the open.
+#[cfg(unix)]
+fn walk_dir(
+    dir: &std::os::fd::OwnedFd,
+    prefix: &str,
+    skip: Option<&[&str]>,
+    visit: &mut Visit<'_>,
+) -> Result<(), Error> {
+    use std::io::Read;
+
+    use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+
+    let mut names: Vec<std::ffi::CString> = Vec::new();
+    for entry in Dir::read_from(dir).map_err(std::io::Error::from)? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name = entry.file_name();
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    for name in names {
+        let text = name.to_string_lossy().into_owned();
+        if skip.is_some_and(|skip| skip.contains(&text.as_str())) {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            text
+        } else {
+            format!("{prefix}/{text}")
+        };
+        let listed = statat(dir, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        match FileType::from_raw_mode(listed.st_mode) {
+            FileType::Directory => {
+                let child = openat(
+                    dir,
+                    name.as_c_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?;
+                walk_dir(&child, &path, None, visit)?;
+            }
+            FileType::RegularFile => {
+                // Non-blocking, so a name swapped for a FIFO cannot hang the
+                // open; the check below then refuses it.
+                let file = openat(
+                    dir,
+                    name.as_c_str(),
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?;
+                let opened = fstat(&file).map_err(std::io::Error::from)?;
+                if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+                    return Err(Error::Tree(
+                        "a file stopped being a regular file while the directory was read",
+                    ));
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::from(file).read_to_end(&mut bytes)?;
+                visit(path, bytes)?;
+            }
+            // A symbolic link, a FIFO, a socket or a device is not the
+            // project's content.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every regular file under `root`, in path order, with its bytes. Entries
+/// named in `skip` at the top level are left out. Without descriptor-relative
+/// opens the files are read by path, after their kind was read from the
+/// directory listing.
+#[cfg(not(unix))]
+fn walk(root: &Path, skip: &[&str], visit: &mut Visit<'_>) -> Result<(), Error> {
+    let mut files = Vec::new();
+    walk_paths(root, root, skip, &mut files)?;
+    for (path, file) in files {
+        visit(path, std::fs::read(&file)?)?;
+    }
+    Ok(())
+}
+
 /// Every regular file under `dir`, as (project path, filesystem path), in
 /// path order. Entries named in `skip` at the top level are left out.
-fn walk(
+#[cfg(not(unix))]
+fn walk_paths(
     root: &Path,
     dir: &Path,
     skip: &[&str],
@@ -502,7 +620,7 @@ fn walk(
         let kind = entry.file_type()?;
         let path = entry.path();
         if kind.is_dir() {
-            walk(root, &path, skip, out)?;
+            walk_paths(root, &path, skip, out)?;
         } else if kind.is_file() {
             let relative = path
                 .strip_prefix(root)

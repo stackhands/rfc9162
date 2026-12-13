@@ -108,7 +108,7 @@ Full shell transcript covering =init=, =sync=, =snapshot=, =history=, =tree=, =d
    :language: text
 #+end_export
 
-- =verify --trusted KEYLINE [--path REL_PATH]= checks the signed checkpoint and optional inclusion proof offline.
+- =verify --trusted KEYLINE [--path REL_PATH] [--since NOTE_FILE]= checks the signed checkpoint and optional inclusion proof offline; with =--since=, it also checks that the checkpoint extends one seen earlier, which is how a rolled-back pack is caught.
 - =prove --path REL_PATH [--index N]= writes a self-contained JSON proof object carrying the checkpoint note, entry bytes, inclusion path, and blob hash so it continues verifying even after later snapshots replace =pack/checkpoint=.
 - =verify-proof --proof FILE --trusted KEYLINE [--blob-file FILE]= verifies that standalone proof object without opening any log directory.
 

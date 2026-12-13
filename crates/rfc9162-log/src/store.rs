@@ -230,6 +230,11 @@ impl Logged {
         let data_size = c.u64()?;
         let data_root: [u8; 32] = c.take(32)?.try_into().expect("32 bytes");
         let n = c.u32()?;
+        // Each replaced index takes eight bytes, so a count the rest of the
+        // entry cannot hold is refused before anything is allocated for it.
+        if n as usize > (body.len() - c.at) / 8 {
+            return Err(Error::Tampered { what });
+        }
         let mut replaced = Vec::with_capacity(n as usize);
         for _ in 0..n {
             replaced.push(c.u64()?);
@@ -1347,6 +1352,35 @@ mod tests {
         let expect = manifest(entries, &patched);
         assert!(matches!(
             Run::decode(&patched, &expect),
+            Err(Error::Tampered { .. })
+        ));
+    }
+
+    #[test]
+    fn a_replaced_count_the_entry_cannot_hold_is_refused() {
+        let logged = Logged {
+            run: RunManifest {
+                entries: 0..=0,
+                key_lo: Vec::new(),
+                key_hi: Vec::new(),
+                run_hash: [0u8; 32],
+                manifest_index: None,
+            },
+            data_size: 1,
+            data_root: [0u8; 32],
+            replaced: Vec::new(),
+        };
+        let honest = logged.encode().unwrap();
+        assert!(Logged::decode(&honest, 1, true)
+            .unwrap()
+            .replaced
+            .is_empty());
+        // The count is the last four bytes of an entry that replaces nothing.
+        let mut bytes = honest.clone();
+        let at = bytes.len() - 4;
+        bytes[at..].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            Logged::decode(&bytes, 1, true),
             Err(Error::Tampered { .. })
         ));
     }

@@ -1,0 +1,1 @@
+`checkpoint::verify` and `checkpoint::verify_cosignatures` return each trusted key once: a signature line repeated in a note, or a key listed twice, no longer adds to the count, so one witness repeated cannot meet a quorum counted on the answer and `rfc9162-sidecar verify` no longer reports one key as several.

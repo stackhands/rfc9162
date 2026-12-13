@@ -40,5 +40,6 @@ Every entry receives the identity key =SHA-256(entry)= plus any keys returned by
 Sealed bundles write =tile/index/<N>= (a 10-bits-per-key split-block Bloom filter plus sorted =(key, offset)= pairs) and record the sidecar SHA-256 in =manifest=.
 
 =PackStore= packs all paths into one append-only file with per-record SHA-256 trailers (so torn tails are ignored) and DEFLATE compression when smaller.
+A record body is at most =MAX_BODY_LEN=, 4 GiB less one byte, on write and on read; a compressed record that states a length over 1032 times its stored bytes, more than DEFLATE can expand to, is refused without being inflated.
 =compact= rewrites the pack with one record per live path and atomically renames it into place without altering tree hashes or proofs.
 See [[file:../howto/rfc9162-tiles.org][the rfc9162-tiles how-to]] for concrete directory and pack recipes.

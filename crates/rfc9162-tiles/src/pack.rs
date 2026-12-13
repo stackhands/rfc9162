@@ -66,6 +66,21 @@ const CODEC_DEFLATE: u8 = 1;
 const COMPRESS_FROM: usize = 128;
 const DEFLATE_LEVEL: u8 = 6;
 
+/// The longest body a record holds, 4 GiB less one byte. It is the writer's
+/// own bound, the most its four-byte length fields carry, and the largest
+/// records a log writes are blobs, whole files a sidecar keeps, so nothing
+/// smaller would read back every pack a writer may produce. A reader
+/// inflates no record past it whatever the record says of itself.
+pub const MAX_BODY_LEN: usize = u32::MAX as usize;
+
+/// The most DEFLATE expands by: a match copies up to 258 bytes and costs at
+/// least one bit for its length and one for its distance, 1032 bytes out for
+/// each byte in. A record that claims more than this from the bytes it
+/// stores is not one a writer produced, and is refused before any of it is
+/// inflated. The bound rests on the stored bytes the file really holds, not
+/// on a length the record states.
+const MAX_INFLATE_RATIO: usize = 1032;
+
 /// kind, codec, path length, stored length, raw length.
 const HEAD_LEN: usize = 1 + 1 + 2 + 4 + 4;
 const DIGEST_LEN: usize = 32;
@@ -401,6 +416,7 @@ impl PackStore {
         } else {
             (CODEC_RAW, body.to_vec())
         };
+        // `MAX_BODY_LEN` is this bound: what fits the four-byte raw length.
         let raw = u32::try_from(body.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "body over 4 GiB"))?;
         let record = encode_stored(kind, codec, path, &stored, raw)?;
@@ -696,9 +712,10 @@ fn unpack(slot: &Slot, stored: Vec<u8>) -> io::Result<Vec<u8>> {
     match slot.codec {
         CODEC_RAW => Ok(stored),
         CODEC_DEFLATE => {
-            let max_raw = usize::try_from(slot.raw).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "pack record size overflows")
-            })?;
+            let max_raw = inflate_limit(slot, stored.len())?;
+            // The inflater grows its output as bytes arrive and stops at
+            // `max_raw`: a stream that holds more fails there, and one that
+            // holds less never has the rest allocated for it.
             let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(&stored, max_raw)
                 .map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("pack record: {e:?}"))
@@ -716,6 +733,27 @@ fn unpack(slot: &Slot, stored: Vec<u8>) -> io::Result<Vec<u8>> {
             format!("pack record codec {other}"),
         )),
     }
+}
+
+/// How far a DEFLATE record may inflate: the length it states, when that is
+/// no more than [`MAX_BODY_LEN`] and no more than [`MAX_INFLATE_RATIO`]
+/// times the bytes it stores. A larger claim is refused here, before the
+/// inflater runs.
+fn inflate_limit(slot: &Slot, stored_len: usize) -> io::Result<usize> {
+    let claimed = usize::try_from(slot.raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pack record size overflows"))?;
+    let possible = stored_len
+        .saturating_mul(MAX_INFLATE_RATIO)
+        .min(MAX_BODY_LEN);
+    if claimed > possible {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pack record claims {claimed} bytes from {stored_len} stored, more than DEFLATE can produce"
+            ),
+        ));
+    }
+    Ok(claimed)
 }
 
 /// Bytes one live path costs a compacted pack: its record and its index row.
@@ -871,7 +909,10 @@ fn parse_index(body: &[u8], first: u64) -> Option<(u64, Vec<(String, Slot)>)> {
         let stop = slot
             .offset
             .checked_add(u64::from(slot.stored) + DIGEST_LEN as u64)?;
-        if slot.start < first || slot.offset < slot.start + HEAD_LEN as u64 || stop > covered {
+        // The offsets are bytes of the file: a sum that does not fit in a
+        // u64 is a slot outside any pack, refused like one out of bounds.
+        let body_from = slot.start.checked_add(HEAD_LEN as u64)?;
+        if slot.start < first || slot.offset < body_from || stop > covered {
             return None;
         }
         slots.push((path, slot));
@@ -1133,6 +1174,39 @@ mod tests {
     }
 
     #[test]
+    fn an_index_slot_whose_start_does_not_fit_is_refused_without_overflow() {
+        let mut live = BTreeMap::new();
+        live.insert(
+            "p".to_string(),
+            Slot {
+                start: u64::MAX - 3,
+                offset: 64,
+                stored: 1,
+                raw: 1,
+                codec: CODEC_RAW,
+            },
+        );
+        let record = encode_index(1024, &live).unwrap();
+        let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
+        assert!(parse_index(body, 32).is_none());
+
+        // The same table with the slot inside the covered region parses.
+        live.insert(
+            "p".to_string(),
+            Slot {
+                start: 40,
+                offset: 64,
+                stored: 1,
+                raw: 1,
+                codec: CODEC_RAW,
+            },
+        );
+        let record = encode_index(1024, &live).unwrap();
+        let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
+        assert_eq!(parse_index(body, 32).unwrap().1.len(), 1);
+    }
+
+    #[test]
     fn deflate_bomb_exceeding_declared_raw_length_is_rejected_without_unbounded_inflate() {
         let payload = vec![b'A'; 65_536];
         let compressed = miniz_oxide::deflate::compress_to_vec(&payload, 6);
@@ -1145,5 +1219,37 @@ mod tests {
         };
         let err = unpack(&slot, compressed).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_record_claiming_more_than_deflate_can_produce_is_refused_before_inflating() {
+        let payload = vec![b'A'; 65_536];
+        let compressed = miniz_oxide::deflate::compress_to_vec(&payload, 6);
+        let slot = |raw: usize| Slot {
+            start: 0,
+            offset: 0,
+            stored: compressed.len() as u32,
+            raw: raw as u32,
+            codec: CODEC_DEFLATE,
+        };
+        // What the writer stored reads back.
+        assert_eq!(
+            unpack(&slot(payload.len()), compressed.clone()).unwrap(),
+            payload
+        );
+        // One byte past the ratio, and the most the field can say.
+        for claim in [compressed.len() * MAX_INFLATE_RATIO + 1, u32::MAX as usize] {
+            let err = unpack(&slot(claim), compressed.clone()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("more than DEFLATE can produce"),
+                "{err}"
+            );
+        }
+        // A claim DEFLATE could meet, which this stream does not, fails at
+        // the length check after the inflater stops.
+        let err = unpack(&slot(payload.len() + 1), compressed.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!err.to_string().contains("DEFLATE can produce"), "{err}");
     }
 }

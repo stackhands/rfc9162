@@ -283,6 +283,7 @@ dependencies = [
  "ed25519-dalek",
  "rfc9162",
  "rfc9162-tiles",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

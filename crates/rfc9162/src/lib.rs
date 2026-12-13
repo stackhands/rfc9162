@@ -92,10 +92,94 @@ impl Head {
     /// The domain names the log, so a head signed for one log is not a head of
     /// another. A log with its own signed format, as deedar's is, need not
     /// call this.
+    ///
+    /// This joins the fields as they are and checks neither. A domain with a
+    /// tab in it moves the field boundaries: `"a\t5"` with size 6 and `"a"`
+    /// with size 5 and a root that starts `6\t` are the same bytes. Sign and
+    /// verify through [`Head::checked_material`], which gives these bytes
+    /// for every well-formed head and refuses the rest.
     #[must_use]
     pub fn material(&self, domain: &str) -> Vec<u8> {
         format!("{domain}\t{}\t{}", self.size, self.root).into_bytes()
     }
+
+    /// [`Head::material`], refused when the bytes would not read back as
+    /// this head under this domain: a `domain` holding a tab, a newline, a
+    /// carriage return or any other control character, or a `root` that is
+    /// not the 64 lower-case hex characters [`hex`] writes. A signer signs
+    /// these bytes and a verifier rebuilds them the same way, so neither
+    /// side accepts a domain the other would split differently.
+    pub fn checked_material(&self, domain: &str) -> Result<Vec<u8>, MaterialError> {
+        check_domain(domain)?;
+        if from_hex(&self.root).is_none() {
+            return Err(MaterialError::Root);
+        }
+        Ok(self.material(domain))
+    }
+
+    /// The head that signed bytes spell under `domain`: exactly `domain`, a
+    /// tab, the decimal size without leading zeros, a tab and the root, with
+    /// nothing after it. The domain is held to the rule of
+    /// [`Head::checked_material`], so the bytes have one reading.
+    pub fn from_material(material: &[u8], domain: &str) -> Result<Self, MaterialError> {
+        check_domain(domain)?;
+        let text = std::str::from_utf8(material).map_err(|_| MaterialError::Form)?;
+        let rest = text
+            .strip_prefix(domain)
+            .and_then(|rest| rest.strip_prefix('\t'))
+            .ok_or(MaterialError::Form)?;
+        let (size, root) = rest.split_once('\t').ok_or(MaterialError::Form)?;
+        if size.is_empty()
+            || !size.bytes().all(|b| b.is_ascii_digit())
+            || (size != "0" && size.starts_with('0'))
+        {
+            return Err(MaterialError::Form);
+        }
+        let size: usize = size.parse().map_err(|_| MaterialError::Form)?;
+        if from_hex(root).is_none() {
+            return Err(MaterialError::Root);
+        }
+        Ok(Self {
+            size,
+            root: root.to_string(),
+        })
+    }
+}
+
+/// Why a head and a domain are not bytes a signature may cover, or why
+/// bytes are not a head under a domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialError {
+    /// The domain holds a tab, a newline, a carriage return or another
+    /// control character.
+    Domain,
+    /// The root is not 64 lower-case hex characters.
+    Root,
+    /// The bytes are not the domain, a canonical decimal size and a root,
+    /// tab-separated.
+    Form,
+}
+
+impl std::fmt::Display for MaterialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Domain => "the domain holds a tab, a line break or another control character",
+            Self::Root => "the root is not 64 lower-case hex characters",
+            Self::Form => "the bytes are not the domain, a decimal size and a root, tab-separated",
+        })
+    }
+}
+
+impl std::error::Error for MaterialError {}
+
+/// A domain is one field of tab-separated text: no control character, which
+/// covers the tab that separates fields and the line breaks a log line or a
+/// note would end on.
+fn check_domain(domain: &str) -> Result<(), MaterialError> {
+    if domain.chars().any(char::is_control) {
+        return Err(MaterialError::Domain);
+    }
+    Ok(())
 }
 
 /// The audit path for the leaf at `index`, RFC 9162 section 2.1.3: sibling
@@ -473,6 +557,68 @@ mod tests {
         assert_eq!(head.size, 0);
         assert_eq!(head.root.len(), 64);
         assert!(inclusion_proof(&[], 0).is_none());
+    }
+
+    /// A well-formed head gives the same bytes checked and unchecked, and
+    /// reads back from them. A domain with a tab, a line break or another
+    /// control character is refused on the signing side and on the
+    /// verifying side, and so is a root that is not the hex [`hex`] writes.
+    #[test]
+    fn material_is_checked_on_both_sides_and_unchanged_for_a_sound_head() {
+        let head = Head::over(&leaves(8));
+        let bytes = head.checked_material("example.org/log").expect("sound");
+        assert_eq!(bytes, head.material("example.org/log"));
+        assert_eq!(
+            bytes,
+            format!("example.org/log\t8\t{}", head.root).into_bytes()
+        );
+        assert_eq!(
+            Head::from_material(&bytes, "example.org/log"),
+            Ok(head.clone())
+        );
+        let empty = Head::over(&[]);
+        let bytes = empty.checked_material("").expect("sound");
+        assert_eq!(Head::from_material(&bytes, ""), Ok(empty));
+
+        for domain in ["a\t5", "a\n", "a\rb", "a\u{0}b", "\u{85}", "\u{1b}[0m"] {
+            assert_eq!(
+                head.checked_material(domain),
+                Err(MaterialError::Domain),
+                "{domain:?}"
+            );
+            assert_eq!(
+                Head::from_material(&head.material(domain), domain),
+                Err(MaterialError::Domain),
+                "{domain:?}"
+            );
+        }
+        // The bytes a tab in the domain makes do not read as a head of the
+        // shorter domain either.
+        assert!(Head::from_material(&head.material("a\t5"), "a").is_err());
+
+        let upper = Head {
+            size: head.size,
+            root: head.root.to_uppercase(),
+        };
+        assert_eq!(upper.checked_material("a-log"), Err(MaterialError::Root));
+        let sound = head.material("a-log");
+        assert_eq!(
+            Head::from_material(&upper.material("a-log"), "a-log"),
+            Err(MaterialError::Root)
+        );
+        assert!(Head::from_material(&sound, "another-log").is_err());
+        let mut trailing = sound.clone();
+        trailing.push(b'\n');
+        assert!(Head::from_material(&trailing, "a-log").is_err());
+        let padded = format!("a-log\t08\t{}", head.root).into_bytes();
+        assert_eq!(
+            Head::from_material(&padded, "a-log"),
+            Err(MaterialError::Form)
+        );
+        assert_eq!(
+            Head::from_material(&sound[..sound.len() - 1], "a-log"),
+            Err(MaterialError::Root)
+        );
     }
 
     /// A root is the lower-case hex a signature over [`Head::material`]

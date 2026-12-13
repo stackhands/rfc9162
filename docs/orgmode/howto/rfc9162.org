@@ -17,6 +17,7 @@ The [[file:../tutorials/getting-started.org][Getting started]] program hashes =a
 #+end_export
 
 =Head::material("example.org/log")= joins the domain, size =3=, and lowercase hex root with tabs and no trailing newline.
+Sign and verify through =Head::checked_material=: it returns the same bytes and refuses a domain that holds a tab, a line break or another control character, which would move the field boundaries.
 
 ** Reject tampered proofs and malformed hex
 

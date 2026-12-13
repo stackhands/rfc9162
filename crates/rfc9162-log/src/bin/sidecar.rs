@@ -11,7 +11,7 @@
 //! rfc9162-sidecar diff    --dir DIR FROM TO
 //! rfc9162-sidecar blob    --dir DIR HEX [--out FILE]
 //! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--meta K=V]...
-//! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH]
+//! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH] [--since NOTE_FILE]
 //! rfc9162-sidecar prove   --dir DIR --path PATH [--index N]
 //! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
 //! ```
@@ -77,6 +77,7 @@ enum Command {
     Verify {
         trusted: Vec<Verifier>,
         path: Option<String>,
+        since: Option<PathBuf>,
     },
     Prove {
         path: String,
@@ -113,6 +114,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     ) = (None, None, None, None, None, None, None, None, None);
     let (mut skip, mut trusted, mut meta, mut rest) =
         (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
+    let mut since = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
@@ -125,6 +127,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--index" => index = Some(value("--index")?),
             "--proof" => proof = Some(PathBuf::from(value("--proof")?)),
             "--blob-file" => blob_file = Some(PathBuf::from(value("--blob-file")?)),
+            "--since" => since = Some(PathBuf::from(value("--since")?)),
             "--skip" => skip.push(value("--skip")?),
             "--trusted" => trusted.push(value("--trusted")?),
             "--meta" => {
@@ -230,6 +233,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             Command::Verify {
                 trusted,
                 path: verify_path,
+                since,
             }
         }
         "prove" => {
@@ -320,13 +324,49 @@ fn read_diff(store: &PackStore, from: u64, to: Option<u64>) -> Result<Vec<(u64, 
     Ok(out)
 }
 
+/// Log indices of the entries carrying `key`, ascending, found through the
+/// runs the log records as entries of its own. The tree the checkpoint signs
+/// covers those runs, and a run withheld or cut short is an error, so the
+/// answer is every entry or none: the tile sidecars and their manifest, which
+/// no checkpoint signs, cannot hide a later entry behind an earlier one.
+fn logged_hits(index: &Index<&PackStore>, key: &[u8]) -> Result<Vec<u64>, rfc9162_log::Error> {
+    let mut hits: Vec<u64> = index
+        .find(key)?
+        .into_iter()
+        .map(|located| located.entry.index)
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    Ok(hits)
+}
+
+/// Refuses a checkpoint whose origin is not the name of a trusted key that
+/// signed it. A signature line names its key, and the name is not part of
+/// the signed text: when one key signs two logs, the checkpoint of one
+/// relabelled with the other's key name still verifies, and only the origin
+/// line, which is signed, says which log it is. `snapshot` signs under the
+/// origin as the key name, so its checkpoints always pass.
+fn signed_for_origin(signed: &[&Verifier], origin: &str) -> Result<(), String> {
+    if signed.iter().any(|key| key.name() == origin) {
+        Ok(())
+    } else {
+        Err(format!(
+            "checkpoint is for {origin}, and no trusted key of that name signed it"
+        ))
+    }
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let dir = args.dir.as_path();
     let out = io::stdout();
     let mut out = out.lock();
     match &args.command {
-        Command::Verify { trusted, path } => {
-            return verify(dir, trusted, path.as_deref(), &mut out);
+        Command::Verify {
+            trusted,
+            path,
+            since,
+        } => {
+            return verify(dir, trusted, path.as_deref(), since.as_deref(), &mut out);
         }
         Command::Prove { path, index } => return prove(dir, path, *index, &mut out),
         Command::VerifyProof {
@@ -402,6 +442,13 @@ fn run(args: &Args) -> Result<(), String> {
                 .get(&format!("blob/{hex}"))
                 .map_err(|e| format!("blob: {e}"))?
                 .ok_or(format!("no blob {hex}"))?;
+            // The name is the content hash. Bytes that do not hash to it are
+            // not the blob, whatever the store says, and are not handed out.
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let got = rfc9162::hex(&digest);
+            if got != *hex {
+                return Err(format!("blob: the bytes stored for {hex} hash to {got}"));
+            }
             match &args.out {
                 Some(file) => std::fs::write(file, &bytes)
                     .map_err(|e| format!("write {}: {e}", file.display()))?,
@@ -481,6 +528,13 @@ fn run(args: &Args) -> Result<(), String> {
                 .and_then(|mut f| f.read_to_string(&mut text))
                 .map_err(|e| format!("read {}: {e}", note_path.display()))?;
             let note = Note::parse(&text).map_err(|e| format!("note: {e}"))?;
+            // The same rule verify applies: the child's origin is the name
+            // of a trusted key that signed it, so one key shared by two
+            // child logs cannot pass one's checkpoint off as the other's.
+            let signed = checkpoint::verify(&note, trusted).map_err(|e| format!("include: {e}"))?;
+            let child =
+                Checkpoint::parse(&note.text).map_err(|e| format!("include: checkpoint: {e}"))?;
+            signed_for_origin(&signed, &child.origin).map_err(|e| format!("include: {e}"))?;
             let index = sidecar
                 .include_checkpoint(path, &note, trusted, args.meta.clone())
                 .map_err(|e| format!("include: {e}"))?;
@@ -510,13 +564,12 @@ fn prove(dir: &Path, path: &str, index: Option<u64>, out: &mut impl Write) -> Re
     let note = Note::parse(&checkpoint_text).map_err(|e| format!("prove: note: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("prove: checkpoint: {e}"))?;
-    let keys = sidecar_keys();
-    let reader = Reader::at(&store, checkpoint.size, checkpoint.root, tiles_keys(&keys))
-        .map_err(|e| format!("prove: open reader at checkpoint: {e}"))?;
-    let key = format!("path={path}");
-    let hits = reader
-        .find(key.as_bytes())
+    let index_view = Index::at(&store, checkpoint.size, checkpoint.root, sidecar_keys())
         .map_err(|e| format!("prove: find {path}: {e}"))?;
+    let reader = index_view.reader();
+    let key = format!("path={path}");
+    let hits =
+        logged_hits(&index_view, key.as_bytes()).map_err(|e| format!("prove: find {path}: {e}"))?;
     let index = match index {
         Some(index) => {
             if !hits.contains(&index) {
@@ -640,6 +693,7 @@ fn verify_proof(
         checkpoint::verify(&note, trusted).map_err(|e| format!("verify-proof: checkpoint: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("verify-proof: checkpoint: {e}"))?;
+    signed_for_origin(&signed, &checkpoint.origin).map_err(|e| format!("verify-proof: {e}"))?;
     let root_hex = rfc9162::hex(&checkpoint.root);
     if origin != checkpoint.origin || size != checkpoint.size || root != root_hex {
         return Err(
@@ -659,10 +713,16 @@ fn verify_proof(
             "verify-proof: inclusion hash {text:?} is not 32 bytes"
         ))?);
     }
+    // The proof functions count in usize. A size or index that does not fit
+    // is refused; cut to the platform's width it would name another tree.
+    let width = |n: u64| {
+        usize::try_from(n)
+            .map_err(|_| format!("verify-proof: {n} does not fit a tree size on this platform"))
+    };
     let proves = rfc9162::verify_inclusion(
         &rfc9162::leaf_hash(entry.as_bytes()),
-        index as usize,
-        size as usize,
+        width(index)?,
+        width(size)?,
         &path_hashes,
         &root_hex,
     );
@@ -719,10 +779,62 @@ fn verify_proof(
     Ok(())
 }
 
+/// Checks that `later`, the pack's checkpoint, extends `earlier`, one the
+/// caller saw before: the same root at the same size, or a larger tree the
+/// pack's tiles prove consistent with it. A smaller tree is a log rolled
+/// back to an older signed head, which a signature check alone accepts.
+fn extends(store: &PackStore, earlier: &Checkpoint, later: &Checkpoint) -> Result<(), String> {
+    let refused = |why: &str| {
+        format!(
+            "verify: the pack's checkpoint of size {} does not extend the --since checkpoint of size {}: {why}",
+            later.size, earlier.size
+        )
+    };
+    if earlier.size > later.size {
+        return Err(refused("the log is shorter than a checkpoint already seen"));
+    }
+    if earlier.size == later.size {
+        return if earlier.root == later.root {
+            Ok(())
+        } else {
+            Err(refused("two roots at one size"))
+        };
+    }
+    if earlier.size == 0 {
+        return if earlier.root == rfc9162::root(&[]) {
+            Ok(())
+        } else {
+            Err(refused("the --since root is not the empty tree's"))
+        };
+    }
+    let keys = sidecar_keys();
+    let reader = Reader::at(store, later.size, later.root, tiles_keys(&keys))
+        .map_err(|e| format!("verify: open reader at checkpoint: {e}"))?;
+    let proof = reader
+        .consistency(earlier.size)
+        .map_err(|e| format!("verify: consistency from size {}: {e}", earlier.size))?
+        .ok_or_else(|| refused("the pack has no consistency proof"))?;
+    let width = |n: u64| {
+        usize::try_from(n).map_err(|_| format!("verify: tree size {n} does not fit this platform"))
+    };
+    if rfc9162::verify_consistency(
+        width(earlier.size)?,
+        &rfc9162::hex(&earlier.root),
+        width(later.size)?,
+        &rfc9162::hex(&later.root),
+        &proof,
+    ) {
+        Ok(())
+    } else {
+        Err(refused("the consistency proof does not verify"))
+    }
+}
+
 fn verify(
     dir: &Path,
     trusted: &[Verifier],
     path: Option<&str>,
+    since: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<(), String> {
     let store = open_read(dir)?;
@@ -736,24 +848,48 @@ fn verify(
     let signed = checkpoint::verify(&note, trusted).map_err(|e| format!("verify: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("verify: checkpoint: {e}"))?;
+    signed_for_origin(&signed, &checkpoint.origin).map_err(|e| format!("verify: {e}"))?;
     let root_hex = rfc9162::hex(&checkpoint.root);
-    writeln!(
-        out,
+    // Nothing is printed until every check asked for has passed: a run that
+    // fails leaves no "verified" line on stdout for a caller to read.
+    let mut lines = vec![format!(
         "verified checkpoint {} size {} root {} by {} trusted key(s)",
         checkpoint.origin,
         checkpoint.size,
         root_hex,
         signed.len()
-    )
-    .map_err(|e| format!("stdout: {e}"))?;
+    )];
+
+    if let Some(file) = since {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| format!("verify: read {}: {e}", file.display()))?;
+        let earlier_note = Note::parse(&text).map_err(|e| format!("verify: --since note: {e}"))?;
+        let earlier_signed = checkpoint::verify(&earlier_note, trusted)
+            .map_err(|e| format!("verify: --since: {e}"))?;
+        let earlier = Checkpoint::parse(&earlier_note.text)
+            .map_err(|e| format!("verify: --since checkpoint: {e}"))?;
+        signed_for_origin(&earlier_signed, &earlier.origin)
+            .map_err(|e| format!("verify: --since: {e}"))?;
+        if earlier.origin != checkpoint.origin {
+            return Err(format!(
+                "verify: --since is a checkpoint of {}, the pack's is of {}",
+                earlier.origin, checkpoint.origin
+            ));
+        }
+        extends(&store, &earlier, &checkpoint)?;
+        lines.push(format!(
+            "verified extension of size {} root {}",
+            earlier.size,
+            rfc9162::hex(&earlier.root)
+        ));
+    }
 
     if let Some(path) = path {
-        let keys = sidecar_keys();
-        let reader = Reader::at(&store, checkpoint.size, checkpoint.root, tiles_keys(&keys))
-            .map_err(|e| format!("verify: open reader at checkpoint: {e}"))?;
+        let index_view = Index::at(&store, checkpoint.size, checkpoint.root, sidecar_keys())
+            .map_err(|e| format!("verify: find {path}: {e}"))?;
+        let reader = index_view.reader();
         let key = format!("path={path}");
-        let hits = reader
-            .find(key.as_bytes())
+        let hits = logged_hits(&index_view, key.as_bytes())
             .map_err(|e| format!("verify: find {path}: {e}"))?;
         let index = hits.last().copied().ok_or(format!(
             "verify: no entry for {path} at checkpoint size {}",
@@ -769,10 +905,14 @@ fn verify(
             .inclusion(index)
             .map_err(|e| format!("verify: inclusion {index}: {e}"))?
             .ok_or(format!("verify: no inclusion proof for index {index}"))?;
+        let width = |n: u64| {
+            usize::try_from(n)
+                .map_err(|_| format!("verify: {n} does not fit a tree size on this platform"))
+        };
         let proves = rfc9162::verify_inclusion(
             &rfc9162::leaf_hash(&bytes),
-            index as usize,
-            checkpoint.size as usize,
+            width(index)?,
+            width(checkpoint.size)?,
             &inclusion,
             &root_hex,
         );
@@ -781,8 +921,7 @@ fn verify(
                 "verify: inclusion for {path} at index {index} does not verify against checkpoint root"
             ));
         }
-        writeln!(
-            out,
+        lines.push(format!(
             "verified inclusion {path} index {index} op {} steps {}",
             match change.op {
                 Op::Put => "put",
@@ -790,8 +929,10 @@ fn verify(
                 Op::Checkpoint => "checkpoint",
             },
             inclusion.len()
-        )
-        .map_err(|e| format!("stdout: {e}"))?;
+        ));
+    }
+    for line in lines {
+        writeln!(out, "{line}").map_err(|e| format!("stdout: {e}"))?;
     }
     Ok(())
 }

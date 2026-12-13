@@ -4,8 +4,8 @@
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
-use rfc9162_tiles::{PackStore, Signer, TileStore};
-use std::path::Path;
+use rfc9162_tiles::{Manifest, Note, PackStore, Signer, TileStore};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn cli(args: &[&str]) -> Output {
@@ -30,6 +30,41 @@ fn write(project: &Path, rel: &str, bytes: &[u8]) {
     let path = project.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+/// A project holding `hosts`, synced and snapshotted under `origin` with the
+/// key of `seed`: the scratch directory, the project, the key file and the
+/// trusted line of that key under `origin`.
+fn snapshotted(seed: u8, origin: &str) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(&project).unwrap();
+    write(&project, "hosts", b"127.0.0.1 localhost\n");
+    let key = dir.path().join("sidecar.pem");
+    std::fs::write(
+        &key,
+        SigningKey::from_bytes(&[seed; 32])
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let p = project.to_str().unwrap();
+    ok(&cli(&["sync", "--dir", p]));
+    ok(&cli(&[
+        "snapshot",
+        "--dir",
+        p,
+        "--key",
+        key.to_str().unwrap(),
+        "--origin",
+        origin,
+    ]));
+    let trusted = Signer::new(origin, SigningKey::from_bytes(&[seed; 32]))
+        .unwrap()
+        .verifier()
+        .to_text();
+    (dir, project, key, trusted)
 }
 
 #[test]
@@ -417,4 +452,362 @@ fn prove_writes_a_proof_that_survives_a_later_snapshot() {
             .code(),
         Some(2)
     );
+}
+
+/// A blob is named by its hash. Bytes the pack holds under that name that do
+/// not hash to it are refused, on stdout and with `--out` alike.
+#[test]
+fn blob_refuses_bytes_that_do_not_hash_to_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(&project).unwrap();
+    let p = project.to_str().unwrap();
+    write(&project, "hosts", b"127.0.0.1 localhost\n");
+    ok(&cli(&["sync", "--dir", p]));
+    let history = ok(&cli(&["history", "--dir", p, "hosts"]));
+    let blob = history
+        .lines()
+        .next()
+        .and_then(|line| line.split('\t').nth(3))
+        .expect("a put line with a blob");
+    assert_eq!(
+        ok(&cli(&["blob", "--dir", p, blob])),
+        "127.0.0.1 localhost\n"
+    );
+
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        store
+            .put(&format!("blob/{blob}"), b"10.0.0.1 localhost\n")
+            .unwrap();
+    }
+
+    let output = cli(&["blob", "--dir", p, blob]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("hash to"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = dir.path().join("hosts.out");
+    let output = cli(&["blob", "--dir", p, blob, "--out", out.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!out.exists(), "a blob that failed its hash was written");
+}
+
+/// A verify that fails prints no "verified" line: the checkpoint line is
+/// held back until the path check has passed too.
+#[test]
+fn verify_prints_nothing_when_a_check_fails() {
+    let (_dir, project, _key, trusted) = snapshotted(11, "example.org/etc");
+    let p = project.to_str().unwrap();
+    let whole = ok(&cli(&[
+        "verify",
+        "--dir",
+        p,
+        "--trusted",
+        trusted.as_str(),
+        "--path",
+        "hosts",
+    ]));
+    let lines: Vec<&str> = whole.lines().collect();
+    assert_eq!(lines.len(), 2, "{whole}");
+    assert!(lines[0].starts_with("verified checkpoint example.org/etc size 2 root "));
+    assert!(lines[1].starts_with("verified inclusion hosts index 0 op put"));
+
+    let output = cli(&[
+        "verify",
+        "--dir",
+        p,
+        "--trusted",
+        trusted.as_str(),
+        "--path",
+        "no/such/file",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no entry for no/such/file"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The tile sidecars and their manifest are not in the tree a checkpoint
+/// signs. A manifest row edited so a sealed bundle is passed over must not
+/// make verify or prove answer with an older entry for the path: both find
+/// the entry through the runs the log records, which the checkpoint covers.
+#[test]
+fn verify_and_prove_find_the_latest_entry_whatever_the_tile_manifest_says() {
+    let (_dir, project, key, trusted) = snapshotted(12, "example.org/etc");
+    let p = project.to_str().unwrap();
+    // `a-target` sorts first, so it is the first entry of each batch: 2 and
+    // then 303. Each batch is over 256 entries, so the tiles seal two
+    // bundles, the earlier `a-target` in the first and the later in the
+    // second.
+    write(&project, "a-target", b"first\n");
+    for i in 0..300 {
+        write(&project, &format!("f{i:03}"), format!("f{i}\n").as_bytes());
+    }
+    let first = ok(&cli(&["sync", "--dir", p]));
+    assert!(first.contains("entries 2..303; size 303"), "{first}");
+    write(&project, "a-target", b"second\n");
+    for i in 0..300 {
+        write(&project, &format!("g{i:03}"), format!("g{i}\n").as_bytes());
+    }
+    let second = ok(&cli(&["sync", "--dir", p]));
+    assert!(second.contains("entries 303..604; size 604"), "{second}");
+    ok(&cli(&[
+        "snapshot",
+        "--dir",
+        p,
+        "--key",
+        key.to_str().unwrap(),
+        "--origin",
+        "example.org/etc",
+    ]));
+
+    let verify = |p: &str| {
+        ok(&cli(&[
+            "verify",
+            "--dir",
+            p,
+            "--trusted",
+            trusted.as_str(),
+            "--path",
+            "a-target",
+        ]))
+    };
+    let honest = verify(p);
+    assert!(
+        honest.contains("verified inclusion a-target index 303 op put"),
+        "{honest}"
+    );
+
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        let mut manifest = Manifest::read(&store).unwrap();
+        assert!(manifest.bundles.len() >= 2, "{}", manifest.bundles.len());
+        // No hex key sorts at or after "g": the second bundle is never a
+        // candidate again.
+        manifest.bundles[1].min = "g".to_string();
+        manifest.write(&store).unwrap();
+    }
+
+    let after = verify(p);
+    assert!(
+        after.contains("verified inclusion a-target index 303 op put"),
+        "{after}"
+    );
+    let proof: serde_json::Value =
+        serde_json::from_str(&ok(&cli(&["prove", "--dir", p, "--path", "a-target"]))).unwrap();
+    assert_eq!(proof["index"], 303);
+}
+
+/// One key signs two logs. The checkpoint of `example.org/other`, with its
+/// signature line renamed to the key the verifier trusts as
+/// `example.org/etc`, is still a valid signature over the text; the origin
+/// line is what tells the logs apart, and verify holds it to the key name.
+#[test]
+fn verify_refuses_a_checkpoint_for_another_origin_under_a_shared_key() {
+    let (dir, project, _key, _) = snapshotted(13, "example.org/other");
+    let p = project.to_str().unwrap();
+    let etc = Signer::new("example.org/etc", SigningKey::from_bytes(&[13u8; 32]))
+        .unwrap()
+        .verifier();
+    let trusted = etc.to_text();
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        let text = String::from_utf8(store.get("checkpoint").unwrap().unwrap()).unwrap();
+        let mut note = Note::parse(&text).unwrap();
+        note.signatures[0].name = "example.org/etc".to_string();
+        note.signatures[0].key_id = etc.key_id();
+        store.put("checkpoint", note.to_text().as_bytes()).unwrap();
+    }
+
+    let output = cli(&["verify", "--dir", p, "--trusted", trusted.as_str()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("checkpoint is for example.org/other"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let proof = ok(&cli(&["prove", "--dir", p, "--path", "hosts"]));
+    let proof_path = dir.path().join("proof.json");
+    std::fs::write(&proof_path, proof).unwrap();
+    let output = cli(&[
+        "verify-proof",
+        "--proof",
+        proof_path.to_str().unwrap(),
+        "--trusted",
+        trusted.as_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+/// An older checkpoint is as validly signed as the newest. A pack rolled
+/// back to it passes a signature check; `--since` with a checkpoint the
+/// caller saw before is what refuses it, and a fork of the same log too.
+#[test]
+fn verify_since_refuses_a_rollback_and_a_fork() {
+    let (dir, project, key, trusted) = snapshotted(14, "example.org/etc");
+    let p = project.to_str().unwrap();
+    let k = key.to_str().unwrap();
+    let pack = project.join(".sidecar/pack");
+    let save = |pack: &Path, name: &str| -> PathBuf {
+        let store = PackStore::open_read(pack).unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, store.get("checkpoint").unwrap().unwrap()).unwrap();
+        file
+    };
+    let grow = |project: &Path, name: &str, bytes: &[u8]| {
+        let p = project.to_str().unwrap();
+        write(project, name, bytes);
+        ok(&cli(&["sync", "--dir", p]));
+        ok(&cli(&[
+            "snapshot",
+            "--dir",
+            p,
+            "--key",
+            k,
+            "--origin",
+            "example.org/etc",
+        ]));
+    };
+    let verify_since = |note: &Path| {
+        cli(&[
+            "verify",
+            "--dir",
+            p,
+            "--trusted",
+            trusted.as_str(),
+            "--since",
+            note.to_str().unwrap(),
+        ])
+    };
+
+    let older = save(&pack, "older.note");
+    grow(&project, "issue", b"welcome\n");
+    let newer = save(&pack, "newer.note");
+    let grown = ok(&verify_since(&older));
+    assert!(
+        grown.contains("verified extension of size 2 root "),
+        "{grown}"
+    );
+    assert!(ok(&verify_since(&newer)).contains("verified extension of size "));
+
+    // The same log with another second file: its checkpoint has the size of
+    // `newer` and another root, and after one more snapshot here it is a
+    // smaller tree this log does not extend.
+    let (_fork_dir, fork, _fork_key, _) = snapshotted(14, "example.org/etc");
+    grow(&fork, "issue", b"go away\n");
+    let forked = save(&fork.join(".sidecar/pack"), "forked.note");
+    let output = verify_since(&forked);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("two roots at one size"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    grow(&project, "motd", b"hello\n");
+    let output = verify_since(&forked);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("consistency proof does not verify"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(ok(&verify_since(&newer)).contains("verified extension of size "));
+
+    // The pack serves the older checkpoint again.
+    {
+        let store = PackStore::open(&pack).unwrap();
+        store
+            .put("checkpoint", &std::fs::read(&older).unwrap())
+            .unwrap();
+    }
+    let plain = ok(&cli(&["verify", "--dir", p, "--trusted", trusted.as_str()]));
+    assert!(plain.contains("verified checkpoint example.org/etc size 2 root "));
+    let output = verify_since(&newer);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("shorter than a checkpoint already seen"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// include holds a child checkpoint to the rule verify applies: its origin
+/// is the name of a trusted key that signed it. A child signed under its own
+/// origin is included; the checkpoint of another log under the same key,
+/// with its signature line renamed, is not.
+#[test]
+fn include_refuses_a_child_checkpoint_for_another_origin_under_a_shared_key() {
+    let (dir, child, _key, stack_line) = snapshotted(15, "example.org/stack");
+    let note_of = |project: &Path, name: &str, rename: Option<&rfc9162_tiles::Verifier>| {
+        let store = PackStore::open_read(project.join(".sidecar/pack")).unwrap();
+        let text = String::from_utf8(store.get("checkpoint").unwrap().unwrap()).unwrap();
+        let mut note = Note::parse(&text).unwrap();
+        if let Some(key) = rename {
+            note.signatures[0].name = key.name().to_string();
+            note.signatures[0].key_id = key.key_id();
+        }
+        let file = dir.path().join(name);
+        std::fs::write(&file, note.to_text()).unwrap();
+        file
+    };
+    let site = dir.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let s = site.to_str().unwrap();
+    ok(&cli(&["init", "--dir", s]));
+
+    let honest = note_of(&child, "stack.note", None);
+    let included = ok(&cli(&[
+        "include",
+        "--dir",
+        s,
+        "stacks/2026",
+        "--note",
+        honest.to_str().unwrap(),
+        "--trusted",
+        stack_line.as_str(),
+    ]));
+    assert!(
+        included.starts_with("included stacks/2026 at "),
+        "{included}"
+    );
+
+    let (_other_dir, other, _other_key, _) = snapshotted(15, "example.org/other");
+    let stack_key = Signer::new("example.org/stack", SigningKey::from_bytes(&[15u8; 32]))
+        .unwrap()
+        .verifier();
+    let renamed = note_of(&other, "renamed.note", Some(&stack_key));
+    let output = cli(&[
+        "include",
+        "--dir",
+        s,
+        "stacks/other",
+        "--note",
+        renamed.to_str().unwrap(),
+        "--trusted",
+        stack_line.as_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("checkpoint is for example.org/other"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(ok(&cli(&["history", "--dir", s, "stacks/other"])).is_empty());
 }

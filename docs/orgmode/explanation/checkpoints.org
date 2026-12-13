@@ -35,6 +35,7 @@ For a log key (type byte =0x01=), the key id is the first four bytes of =SHA-256
 
 A witness signs a =cosignature/v1= line (type byte =0x04=) covering =cosignature/v1=, =time <unix seconds>=, and the checkpoint body.
 =Cosigner::cosign= appends the line, and =verify_cosignatures= verifies witness lines against trusted witness keys (shown in [[file:../howto/rfc9162-tiles.org][the rfc9162-tiles how-to]]).
+=checkpoint::verify= and =verify_cosignatures= return each trusted key once, however many signature lines carry it, so a witness quorum is the length of the answer.
 
 ** What a checkpoint covers
 

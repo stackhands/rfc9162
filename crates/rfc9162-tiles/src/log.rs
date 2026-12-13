@@ -47,7 +47,8 @@ impl TreeState {
         Self::parse(&text).map(Some)
     }
 
-    /// The state in its two-line text.
+    /// The state in its two-line text, exactly as [`TreeState::to_text`]
+    /// writes it; anything after the root line is refused.
     pub fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines();
         let size_line = lines.next().ok_or_else(|| Error::Corrupt {
@@ -74,7 +75,17 @@ impl TreeState {
                 path: TREE_STATE.to_string(),
                 reason: "second line is not a hex root".to_string(),
             })?;
-        Ok(Self { size, root })
+        let state = Self { size, root };
+        // The state is the two lines `to_text` writes and nothing else: a
+        // third line, a carriage return or a missing final newline is a
+        // file something other than the writer produced.
+        if state.to_text() != text {
+            return Err(Error::Corrupt {
+                path: TREE_STATE.to_string(),
+                reason: "bytes beyond the size line and the root line".to_string(),
+            });
+        }
+        Ok(state)
     }
 
     /// The two-line text.
@@ -772,5 +783,40 @@ impl<S: TileStore> Reader<S> {
             }
         }
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_state_is_its_two_lines_and_nothing_after_them() {
+        let state = TreeState {
+            size: 7,
+            root: [0xabu8; 32],
+        };
+        let text = state.to_text();
+        assert_eq!(TreeState::parse(&text).unwrap(), state);
+        let empty = TreeState {
+            size: 0,
+            root: rfc9162::root(&[]),
+        };
+        assert_eq!(TreeState::parse(&empty.to_text()).unwrap(), empty);
+
+        let root = rfc9162::hex(&state.root);
+        for other in [
+            format!("{text}8\n"),
+            format!("{text}\n"),
+            format!("{text}trailing"),
+            format!("7\n{root}"),
+            format!("7\r\n{root}\r\n"),
+            format!("7\n{root}\n{root}\n"),
+        ] {
+            assert!(
+                matches!(TreeState::parse(&other), Err(Error::Corrupt { .. })),
+                "{other:?}"
+            );
+        }
     }
 }

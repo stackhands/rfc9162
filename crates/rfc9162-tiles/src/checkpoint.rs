@@ -381,16 +381,20 @@ impl Verifier {
 /// Checks a note's log signatures against `trusted` log keys: a line whose
 /// name and key id match a trusted key has to verify, lines from unknown
 /// keys are ignored, and at least one trusted key has to have signed.
-/// Returns the trusted keys that verified, in note order.
+/// Returns the trusted keys that verified, in note order, each key once: a
+/// line repeated for one key, or one key listed twice in `trusted`, is still
+/// one signer, so the length of the answer counts distinct keys.
 pub fn verify<'a>(note: &Note, trusted: &'a [Verifier]) -> Result<Vec<&'a Verifier>> {
-    let mut verified = Vec::new();
+    let mut verified: Vec<&'a Verifier> = Vec::new();
     for sig in &note.signatures {
         for key in trusted
             .iter()
             .filter(|k| k.kind == ED25519_LOG && k.matches(sig))
         {
             key.check(note.text.as_bytes(), &sig.payload)?;
-            verified.push(key);
+            if !verified.contains(&key) {
+                verified.push(key);
+            }
         }
     }
     if verified.is_empty() {
@@ -430,9 +434,13 @@ pub fn cosignature_payload(timestamp: u64, signature: &[u8]) -> Vec<u8> {
 /// `time <t>` and the note text. Returns each verified witness with its
 /// timestamp, in note order; lines from unknown keys are ignored. A trusted
 /// witness that signed nothing is not an error; a witness line that does not
-/// verify is.
+/// verify is. A witness is returned once, with the timestamp of its first
+/// line, however many lines it has and however often `witnesses` lists it,
+/// so the length of the answer counts distinct witnesses and a quorum
+/// counted on it is not met by one witness repeated.
 pub fn verify_cosignatures(note: &Note, witnesses: &[Verifier]) -> Result<Vec<Cosignature>> {
     let mut verified = Vec::new();
+    let mut seen: Vec<&Verifier> = Vec::new();
     for sig in &note.signatures {
         for witness in witnesses
             .iter()
@@ -443,6 +451,10 @@ pub fn verify_cosignatures(note: &Note, witnesses: &[Verifier]) -> Result<Vec<Co
             })?;
             let timestamp = u64::from_be_bytes(stamp.try_into().expect("eight bytes"));
             witness.check(&cosignature_message(&note.text, timestamp), signature)?;
+            if seen.contains(&witness) {
+                continue;
+            }
+            seen.push(witness);
             verified.push(Cosignature {
                 name: witness.name.clone(),
                 timestamp,

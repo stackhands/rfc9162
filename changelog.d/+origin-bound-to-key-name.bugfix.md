@@ -1,0 +1,1 @@
+`rfc9162-sidecar verify` and `verify-proof` refuse a checkpoint whose origin is not the name of a trusted key that signed it. A signature line's key name is outside the signed text, so where one key signs two logs, the checkpoint of one with its line renamed verified as the other.
