@@ -4,7 +4,7 @@
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
-use rfc9162_tiles::{Manifest, PackStore, Signer, TileStore};
+use rfc9162_tiles::{Manifest, Note, PackStore, Signer, TileStore};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -607,4 +607,48 @@ fn verify_and_prove_find_the_latest_entry_whatever_the_tile_manifest_says() {
     let proof: serde_json::Value =
         serde_json::from_str(&ok(&cli(&["prove", "--dir", p, "--path", "a-target"]))).unwrap();
     assert_eq!(proof["index"], 303);
+}
+
+/// One key signs two logs. The checkpoint of `example.org/other`, with its
+/// signature line renamed to the key the verifier trusts as
+/// `example.org/etc`, is still a valid signature over the text; the origin
+/// line is what tells the logs apart, and verify holds it to the key name.
+#[test]
+fn verify_refuses_a_checkpoint_for_another_origin_under_a_shared_key() {
+    let (dir, project, _key, _) = snapshotted(13, "example.org/other");
+    let p = project.to_str().unwrap();
+    let etc = Signer::new("example.org/etc", SigningKey::from_bytes(&[13u8; 32]))
+        .unwrap()
+        .verifier();
+    let trusted = etc.to_text();
+    {
+        let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
+        let text = String::from_utf8(store.get("checkpoint").unwrap().unwrap()).unwrap();
+        let mut note = Note::parse(&text).unwrap();
+        note.signatures[0].name = "example.org/etc".to_string();
+        note.signatures[0].key_id = etc.key_id();
+        store.put("checkpoint", note.to_text().as_bytes()).unwrap();
+    }
+
+    let output = cli(&["verify", "--dir", p, "--trusted", trusted.as_str()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("checkpoint is for example.org/other"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let proof = ok(&cli(&["prove", "--dir", p, "--path", "hosts"]));
+    let proof_path = dir.path().join("proof.json");
+    std::fs::write(&proof_path, proof).unwrap();
+    let output = cli(&[
+        "verify-proof",
+        "--proof",
+        proof_path.to_str().unwrap(),
+        "--trusted",
+        trusted.as_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
 }

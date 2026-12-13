@@ -336,6 +336,22 @@ fn logged_hits(index: &Index<&PackStore>, key: &[u8]) -> Result<Vec<u64>, rfc916
     Ok(hits)
 }
 
+/// Refuses a checkpoint whose origin is not the name of a trusted key that
+/// signed it. A signature line names its key, and the name is not part of
+/// the signed text: when one key signs two logs, the checkpoint of one
+/// relabelled with the other's key name still verifies, and only the origin
+/// line, which is signed, says which log it is. `snapshot` signs under the
+/// origin as the key name, so its checkpoints always pass.
+fn signed_for_origin(signed: &[&Verifier], origin: &str) -> Result<(), String> {
+    if signed.iter().any(|key| key.name() == origin) {
+        Ok(())
+    } else {
+        Err(format!(
+            "checkpoint is for {origin}, and no trusted key of that name signed it"
+        ))
+    }
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let dir = args.dir.as_path();
     let out = io::stdout();
@@ -662,6 +678,7 @@ fn verify_proof(
         checkpoint::verify(&note, trusted).map_err(|e| format!("verify-proof: checkpoint: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("verify-proof: checkpoint: {e}"))?;
+    signed_for_origin(&signed, &checkpoint.origin).map_err(|e| format!("verify-proof: {e}"))?;
     let root_hex = rfc9162::hex(&checkpoint.root);
     if origin != checkpoint.origin || size != checkpoint.size || root != root_hex {
         return Err(
@@ -758,6 +775,7 @@ fn verify(
     let signed = checkpoint::verify(&note, trusted).map_err(|e| format!("verify: {e}"))?;
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("verify: checkpoint: {e}"))?;
+    signed_for_origin(&signed, &checkpoint.origin).map_err(|e| format!("verify: {e}"))?;
     let root_hex = rfc9162::hex(&checkpoint.root);
     // Nothing is printed until every check asked for has passed: a run that
     // fails leaves no "verified" line on stdout for a caller to read.

@@ -38,6 +38,7 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 - =--skip NAME= (repeatable): skips top-level entries during =sync= (=.sidecar= is always skipped).
 - =--key KEY.pem=: PKCS#8 PEM Ed25519 signing key (=-----BEGIN PRIVATE KEY-----=).
 - =--trusted KEYLINE= (repeatable): verifier line in =name+keyid+base64= format.
+  For =verify= and =verify-proof= the checkpoint's origin has to be the name of a trusted key that signed it, as =snapshot= writes it; a checkpoint for another origin is status 1 even when the same key signed it.
 - =--note FILE=: signed checkpoint text of a child log.
 
 ** Subcommands and output
