@@ -5,7 +5,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
 use rfc9162_tiles::{PackStore, Signer, TileStore};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn cli(args: &[&str]) -> Output {
@@ -30,6 +30,41 @@ fn write(project: &Path, rel: &str, bytes: &[u8]) {
     let path = project.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+/// A project holding `hosts`, synced and snapshotted under `origin` with the
+/// key of `seed`: the scratch directory, the project, the key file and the
+/// trusted line of that key under `origin`.
+fn snapshotted(seed: u8, origin: &str) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(&project).unwrap();
+    write(&project, "hosts", b"127.0.0.1 localhost\n");
+    let key = dir.path().join("sidecar.pem");
+    std::fs::write(
+        &key,
+        SigningKey::from_bytes(&[seed; 32])
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let p = project.to_str().unwrap();
+    ok(&cli(&["sync", "--dir", p]));
+    ok(&cli(&[
+        "snapshot",
+        "--dir",
+        p,
+        "--key",
+        key.to_str().unwrap(),
+        "--origin",
+        origin,
+    ]));
+    let trusted = Signer::new(origin, SigningKey::from_bytes(&[seed; 32]))
+        .unwrap()
+        .verifier()
+        .to_text();
+    (dir, project, key, trusted)
 }
 
 #[test]
@@ -459,4 +494,46 @@ fn blob_refuses_bytes_that_do_not_hash_to_the_name() {
     let output = cli(&["blob", "--dir", p, blob, "--out", out.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(!out.exists(), "a blob that failed its hash was written");
+}
+
+/// A verify that fails prints no "verified" line: the checkpoint line is
+/// held back until the path check has passed too.
+#[test]
+fn verify_prints_nothing_when_a_check_fails() {
+    let (_dir, project, _key, trusted) = snapshotted(11, "example.org/etc");
+    let p = project.to_str().unwrap();
+    let whole = ok(&cli(&[
+        "verify",
+        "--dir",
+        p,
+        "--trusted",
+        trusted.as_str(),
+        "--path",
+        "hosts",
+    ]));
+    let lines: Vec<&str> = whole.lines().collect();
+    assert_eq!(lines.len(), 2, "{whole}");
+    assert!(lines[0].starts_with("verified checkpoint example.org/etc size 2 root "));
+    assert!(lines[1].starts_with("verified inclusion hosts index 0 op put"));
+
+    let output = cli(&[
+        "verify",
+        "--dir",
+        p,
+        "--trusted",
+        trusted.as_str(),
+        "--path",
+        "no/such/file",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no entry for no/such/file"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

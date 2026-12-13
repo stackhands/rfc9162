@@ -744,15 +744,15 @@ fn verify(
     let checkpoint =
         Checkpoint::parse(&note.text).map_err(|e| format!("verify: checkpoint: {e}"))?;
     let root_hex = rfc9162::hex(&checkpoint.root);
-    writeln!(
-        out,
+    // Nothing is printed until every check asked for has passed: a run that
+    // fails leaves no "verified" line on stdout for a caller to read.
+    let mut lines = vec![format!(
         "verified checkpoint {} size {} root {} by {} trusted key(s)",
         checkpoint.origin,
         checkpoint.size,
         root_hex,
         signed.len()
-    )
-    .map_err(|e| format!("stdout: {e}"))?;
+    )];
 
     if let Some(path) = path {
         let keys = sidecar_keys();
@@ -788,8 +788,7 @@ fn verify(
                 "verify: inclusion for {path} at index {index} does not verify against checkpoint root"
             ));
         }
-        writeln!(
-            out,
+        lines.push(format!(
             "verified inclusion {path} index {index} op {} steps {}",
             match change.op {
                 Op::Put => "put",
@@ -797,8 +796,10 @@ fn verify(
                 Op::Checkpoint => "checkpoint",
             },
             inclusion.len()
-        )
-        .map_err(|e| format!("stdout: {e}"))?;
+        ));
+    }
+    for line in lines {
+        writeln!(out, "{line}").map_err(|e| format!("stdout: {e}"))?;
     }
     Ok(())
 }

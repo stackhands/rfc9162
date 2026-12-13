@@ -1,0 +1,1 @@
+`rfc9162-sidecar verify` prints its `verified` lines only after every check it was asked for has passed. With `--path`, a failed inclusion check exited 1 but had already printed `verified checkpoint ...` on stdout, which a caller reading the output took for success.

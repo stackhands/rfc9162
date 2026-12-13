@@ -52,7 +52,7 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 | =diff= | Changes with index in =FROM..TO= (=TO= clamped to current size; skips manifest entries) |
 | =blob= | Raw bytes of blob =HEX= on stdout or =--out FILE=; bytes in the pack that do not hash to =HEX= are refused with status 1 and nothing is written |
 | =include= | =included PATH at INDEX= (verifies child note and refuses regressions or equivocation; a child note whose origin differs from the origin of the last note logged under =PATH= is refused) |
-| =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=; adds inclusion check when =--path= is given |
+| =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=, then =verified inclusion PATH index INDEX op OP steps N= when =--path= is given; nothing is printed unless every check passed |
 | =prove= | Self-contained JSON proof with the keys =checkpoint= (signed note text), =entry= (entry bytes as text), =inclusion= (hex hashes of the inclusion path), =index= (entry index), =op= (=put=, =delete= or =checkpoint=), =origin= (origin of the checkpoint), =path=, =root= (checkpoint root, hex), =size= (checkpoint size), and =blob= (blob digest, hex; present when the entry has one) |
 | =verify-proof= | =verified proof PATH index INDEX size SIZE root HEX by N trusted key(s)= (checks optional =--blob-file= SHA-256) |
 
