@@ -277,3 +277,47 @@ fn a_parent_logs_its_children_s_checkpoints_and_refuses_an_equivocation() {
         found.iter().map(|f| f.index).collect::<Vec<_>>()
     );
 }
+
+/// sync_dir opens every name relative to the directory that lists it and
+/// without following links, so a link planted in the tree, to a file or to
+/// a directory, inside the project or out of it, puts none of its target's
+/// bytes in the log. The root itself may be reached through a link.
+#[test]
+fn syncing_reads_nothing_through_a_planted_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(project.join("etc")).unwrap();
+    std::fs::create_dir_all(outside.join("tree")).unwrap();
+    std::fs::write(project.join("etc/hosts"), b"127.0.0.1 localhost\n").unwrap();
+    std::fs::write(outside.join("secret"), b"do not log me\n").unwrap();
+    std::fs::write(outside.join("tree/inner"), b"nor me\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret"), project.join("etc/shadow")).unwrap();
+    std::os::unix::fs::symlink(outside.join("tree"), project.join("vendor")).unwrap();
+    std::os::unix::fs::symlink("etc", project.join("alias")).unwrap();
+
+    let store = PackStore::open(dir.path().join("pack")).unwrap();
+    let mut sidecar = Sidecar::open(&store).unwrap();
+    let first = sidecar.sync_dir(&project, &[], &meta("sync")).unwrap();
+    assert_eq!(first.added, vec!["etc/hosts"]);
+    assert!(first.changed.is_empty() && first.deleted.is_empty());
+    assert_eq!(store.list("blob").unwrap().len(), 1);
+
+    // The one regular file becomes a link to the secret: the path is gone
+    // from the project, and the secret is still not read.
+    std::fs::remove_file(project.join("etc/hosts")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret"), project.join("etc/hosts")).unwrap();
+    let second = sidecar.sync_dir(&project, &[], &meta("sync")).unwrap();
+    assert_eq!(second.deleted, vec!["etc/hosts"]);
+    assert!(second.added.is_empty() && second.changed.is_empty());
+    assert_eq!(store.list("blob").unwrap().len(), 1);
+
+    // A root given as a link is the caller's own path and is followed.
+    std::fs::write(project.join("etc/motd"), b"welcome\n").unwrap();
+    let link = dir.path().join("project-link");
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    let third = sidecar.sync_dir(&link, &[], &meta("sync")).unwrap();
+    assert_eq!(third.added, vec!["etc/motd"]);
+    assert!(third.changed.is_empty() && third.deleted.is_empty());
+    assert_eq!(store.list("blob").unwrap().len(), 2);
+}

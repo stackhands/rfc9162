@@ -47,7 +47,7 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 | Command | Output |
 |---------+--------|
 | =init= | =sidecar at DIR/.sidecar size SIZE= |
-| =sync= | One =added=, =changed=, or =deleted= line per path, then summary line with entry range and size |
+| =sync= | One =added=, =changed=, or =deleted= line per path, then summary line with entry range and size; only regular files are recorded, each opened relative to its directory without following a symbolic link, so a link in the tree never brings bytes from outside =DIR= into the log |
 | =snapshot= | =snapshot ORIGIN size SIZE root HEX= (seals unsealed tail and signs checkpoint) |
 | =history= | Tab-separated lines oldest first: =INDEX  put  PATH  BLOBHEX  SIZE= (deletes omit blob/size) |
 | =tree= | One line per live path at =SIZE= (or current size if omitted), sorted by path, with tab-separated fields =PATH INDEX BLOBHEX SIZE=: the index of the entry that last recorded the path, the blob digest or =-= when there is none, and the size or =0= when there is none |

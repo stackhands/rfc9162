@@ -18,6 +18,9 @@ serde_json.workspace = true
 sha2.workspace = true
 ed25519-dalek.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [[bin]]
 name = "rfc9162-sidecar"
 path = "src/bin/sidecar.rs"
