@@ -652,3 +652,97 @@ fn verify_refuses_a_checkpoint_for_another_origin_under_a_shared_key() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
 }
+
+/// An older checkpoint is as validly signed as the newest. A pack rolled
+/// back to it passes a signature check; `--since` with a checkpoint the
+/// caller saw before is what refuses it, and a fork of the same log too.
+#[test]
+fn verify_since_refuses_a_rollback_and_a_fork() {
+    let (dir, project, key, trusted) = snapshotted(14, "example.org/etc");
+    let p = project.to_str().unwrap();
+    let k = key.to_str().unwrap();
+    let pack = project.join(".sidecar/pack");
+    let save = |pack: &Path, name: &str| -> PathBuf {
+        let store = PackStore::open_read(pack).unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, store.get("checkpoint").unwrap().unwrap()).unwrap();
+        file
+    };
+    let grow = |project: &Path, name: &str, bytes: &[u8]| {
+        let p = project.to_str().unwrap();
+        write(project, name, bytes);
+        ok(&cli(&["sync", "--dir", p]));
+        ok(&cli(&[
+            "snapshot",
+            "--dir",
+            p,
+            "--key",
+            k,
+            "--origin",
+            "example.org/etc",
+        ]));
+    };
+    let verify_since = |note: &Path| {
+        cli(&[
+            "verify",
+            "--dir",
+            p,
+            "--trusted",
+            trusted.as_str(),
+            "--since",
+            note.to_str().unwrap(),
+        ])
+    };
+
+    let older = save(&pack, "older.note");
+    grow(&project, "issue", b"welcome\n");
+    let newer = save(&pack, "newer.note");
+    let grown = ok(&verify_since(&older));
+    assert!(
+        grown.contains("verified extension of size 2 root "),
+        "{grown}"
+    );
+    assert!(ok(&verify_since(&newer)).contains("verified extension of size "));
+
+    // The same log with another second file: its checkpoint has the size of
+    // `newer` and another root, and after one more snapshot here it is a
+    // smaller tree this log does not extend.
+    let (_fork_dir, fork, _fork_key, _) = snapshotted(14, "example.org/etc");
+    grow(&fork, "issue", b"go away\n");
+    let forked = save(&fork.join(".sidecar/pack"), "forked.note");
+    let output = verify_since(&forked);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("two roots at one size"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    grow(&project, "motd", b"hello\n");
+    let output = verify_since(&forked);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("consistency proof does not verify"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(ok(&verify_since(&newer)).contains("verified extension of size "));
+
+    // The pack serves the older checkpoint again.
+    {
+        let store = PackStore::open(&pack).unwrap();
+        store
+            .put("checkpoint", &std::fs::read(&older).unwrap())
+            .unwrap();
+    }
+    let plain = ok(&cli(&["verify", "--dir", p, "--trusted", trusted.as_str()]));
+    assert!(plain.contains("verified checkpoint example.org/etc size 2 root "));
+    let output = verify_since(&newer);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("shorter than a checkpoint already seen"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

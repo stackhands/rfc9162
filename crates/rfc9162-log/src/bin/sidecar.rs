@@ -11,7 +11,7 @@
 //! rfc9162-sidecar diff    --dir DIR FROM TO
 //! rfc9162-sidecar blob    --dir DIR HEX [--out FILE]
 //! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--meta K=V]...
-//! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH]
+//! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH] [--since NOTE_FILE]
 //! rfc9162-sidecar prove   --dir DIR --path PATH [--index N]
 //! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
 //! ```
@@ -77,6 +77,7 @@ enum Command {
     Verify {
         trusted: Vec<Verifier>,
         path: Option<String>,
+        since: Option<PathBuf>,
     },
     Prove {
         path: String,
@@ -113,6 +114,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     ) = (None, None, None, None, None, None, None, None, None);
     let (mut skip, mut trusted, mut meta, mut rest) =
         (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
+    let mut since = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
@@ -125,6 +127,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--index" => index = Some(value("--index")?),
             "--proof" => proof = Some(PathBuf::from(value("--proof")?)),
             "--blob-file" => blob_file = Some(PathBuf::from(value("--blob-file")?)),
+            "--since" => since = Some(PathBuf::from(value("--since")?)),
             "--skip" => skip.push(value("--skip")?),
             "--trusted" => trusted.push(value("--trusted")?),
             "--meta" => {
@@ -230,6 +233,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             Command::Verify {
                 trusted,
                 path: verify_path,
+                since,
             }
         }
         "prove" => {
@@ -357,8 +361,12 @@ fn run(args: &Args) -> Result<(), String> {
     let out = io::stdout();
     let mut out = out.lock();
     match &args.command {
-        Command::Verify { trusted, path } => {
-            return verify(dir, trusted, path.as_deref(), &mut out);
+        Command::Verify {
+            trusted,
+            path,
+            since,
+        } => {
+            return verify(dir, trusted, path.as_deref(), since.as_deref(), &mut out);
         }
         Command::Prove { path, index } => return prove(dir, path, *index, &mut out),
         Command::VerifyProof {
@@ -758,10 +766,62 @@ fn verify_proof(
     Ok(())
 }
 
+/// Checks that `later`, the pack's checkpoint, extends `earlier`, one the
+/// caller saw before: the same root at the same size, or a larger tree the
+/// pack's tiles prove consistent with it. A smaller tree is a log rolled
+/// back to an older signed head, which a signature check alone accepts.
+fn extends(store: &PackStore, earlier: &Checkpoint, later: &Checkpoint) -> Result<(), String> {
+    let refused = |why: &str| {
+        format!(
+            "verify: the pack's checkpoint of size {} does not extend the --since checkpoint of size {}: {why}",
+            later.size, earlier.size
+        )
+    };
+    if earlier.size > later.size {
+        return Err(refused("the log is shorter than a checkpoint already seen"));
+    }
+    if earlier.size == later.size {
+        return if earlier.root == later.root {
+            Ok(())
+        } else {
+            Err(refused("two roots at one size"))
+        };
+    }
+    if earlier.size == 0 {
+        return if earlier.root == rfc9162::root(&[]) {
+            Ok(())
+        } else {
+            Err(refused("the --since root is not the empty tree's"))
+        };
+    }
+    let keys = sidecar_keys();
+    let reader = Reader::at(store, later.size, later.root, tiles_keys(&keys))
+        .map_err(|e| format!("verify: open reader at checkpoint: {e}"))?;
+    let proof = reader
+        .consistency(earlier.size)
+        .map_err(|e| format!("verify: consistency from size {}: {e}", earlier.size))?
+        .ok_or_else(|| refused("the pack has no consistency proof"))?;
+    let width = |n: u64| {
+        usize::try_from(n).map_err(|_| format!("verify: tree size {n} does not fit this platform"))
+    };
+    if rfc9162::verify_consistency(
+        width(earlier.size)?,
+        &rfc9162::hex(&earlier.root),
+        width(later.size)?,
+        &rfc9162::hex(&later.root),
+        &proof,
+    ) {
+        Ok(())
+    } else {
+        Err(refused("the consistency proof does not verify"))
+    }
+}
+
 fn verify(
     dir: &Path,
     trusted: &[Verifier],
     path: Option<&str>,
+    since: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<(), String> {
     let store = open_read(dir)?;
@@ -786,6 +846,30 @@ fn verify(
         root_hex,
         signed.len()
     )];
+
+    if let Some(file) = since {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| format!("verify: read {}: {e}", file.display()))?;
+        let earlier_note = Note::parse(&text).map_err(|e| format!("verify: --since note: {e}"))?;
+        let earlier_signed = checkpoint::verify(&earlier_note, trusted)
+            .map_err(|e| format!("verify: --since: {e}"))?;
+        let earlier = Checkpoint::parse(&earlier_note.text)
+            .map_err(|e| format!("verify: --since checkpoint: {e}"))?;
+        signed_for_origin(&earlier_signed, &earlier.origin)
+            .map_err(|e| format!("verify: --since: {e}"))?;
+        if earlier.origin != checkpoint.origin {
+            return Err(format!(
+                "verify: --since is a checkpoint of {}, the pack's is of {}",
+                earlier.origin, checkpoint.origin
+            ));
+        }
+        extends(&store, &earlier, &checkpoint)?;
+        lines.push(format!(
+            "verified extension of size {} root {}",
+            earlier.size,
+            rfc9162::hex(&earlier.root)
+        ));
+    }
 
     if let Some(path) = path {
         let index_view = Index::at(&store, checkpoint.size, checkpoint.root, sidecar_keys())

@@ -29,7 +29,7 @@ rfc9162-sidecar tree         --dir DIR [SIZE]
 rfc9162-sidecar diff         --dir DIR FROM TO
 rfc9162-sidecar blob         --dir DIR HEX [--out FILE]
 rfc9162-sidecar include      --dir DIR PATH --note FILE --trusted KEYLINE... [--meta K=V]...
-rfc9162-sidecar verify       --dir DIR --trusted KEYLINE... [--path REL_PATH]
+rfc9162-sidecar verify       --dir DIR --trusted KEYLINE... [--path REL_PATH] [--since NOTE_FILE]
 rfc9162-sidecar prove        --dir DIR --path PATH [--index N]
 rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
 #+end_src
@@ -40,6 +40,7 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 - =--trusted KEYLINE= (repeatable): verifier line in =name+keyid+base64= format.
   For =verify= and =verify-proof= the checkpoint's origin has to be the name of a trusted key that signed it, as =snapshot= writes it; a checkpoint for another origin is status 1 even when the same key signed it.
 - =--note FILE=: signed checkpoint text of a child log.
+- =--since NOTE_FILE=: signed checkpoint text of this log that the caller saw before, such as the =checkpoint= value of an earlier proof. =verify= then also requires the pack's checkpoint to extend it: the same origin, and the same root at the same size or a larger tree whose consistency proof verifies. A pack rolled back to an older checkpoint, or holding another history, is status 1.
 
 ** Subcommands and output
 
@@ -53,11 +54,14 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 | =diff= | Changes with index in =FROM..TO= (=TO= clamped to current size; skips manifest entries) |
 | =blob= | Raw bytes of blob =HEX= on stdout or =--out FILE=; bytes in the pack that do not hash to =HEX= are refused with status 1 and nothing is written |
 | =include= | =included PATH at INDEX= (verifies child note and refuses regressions or equivocation; a child note whose origin differs from the origin of the last note logged under =PATH= is refused) |
-| =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=, then =verified inclusion PATH index INDEX op OP steps N= when =--path= is given; nothing is printed unless every check passed |
+| =verify= | =verified checkpoint ORIGIN size SIZE root HEX by N trusted key(s)=, then =verified inclusion PATH index INDEX op OP steps N= when =--path= is given, and =verified extension of size SIZE root HEX= when =--since= is given; nothing is printed unless every check passed |
 | =prove= | Self-contained JSON proof with the keys =checkpoint= (signed note text), =entry= (entry bytes as text), =inclusion= (hex hashes of the inclusion path), =index= (entry index), =op= (=put=, =delete= or =checkpoint=), =origin= (origin of the checkpoint), =path=, =root= (checkpoint root, hex), =size= (checkpoint size), and =blob= (blob digest, hex; present when the entry has one) |
 | =verify-proof= | =verified proof PATH index INDEX size SIZE root HEX by N trusted key(s)= (checks optional =--blob-file= SHA-256) |
 
 =verify --path= and =prove= find the entries for a path through the runs the log records as entries of its own, which the checkpoint's root covers; the tile sidecars and their manifest, which no checkpoint signs, are not consulted.
 The entry they answer with is the latest one for the path below the checkpoint size, and a run that is missing or does not match its logged hash is status 1, never an older entry.
+
+A checkpoint signature says the log's key signed that tree at some time, not that it is the newest tree: every older checkpoint verifies as well.
+A caller that keeps the last checkpoint it accepted and passes it as =--since= detects a pack that was rolled back or rewritten.
 
 See [[file:../howto/rfc9162-log.org][rfc9162-log how-to]] for a complete shell transcript.
