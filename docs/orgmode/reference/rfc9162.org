@@ -29,7 +29,7 @@ The crate root doc includes a tested example hashing =alpha=, =beta=, and =gamma
    * - `verify_consistency <../api/rfc9162/fn.verify_consistency.html>`_
      - Verifies a consistency proof against two lowercase hexadecimal roots
    * - `Head <../api/rfc9162/struct.Head.html>`_
-     - Size and lowercase hex root (``over`` builds one; ``material`` formats tab-separated signing input)
+     - Size and lowercase hex root (``over`` builds one; ``material`` formats tab-separated signing input; ``checked_material`` gives the same bytes and refuses a domain with a control character or a root that is not lowercase hex; ``from_material`` reads signed bytes back under the same rule)
    * - `hex <../api/rfc9162/fn.hex.html>`_
      - Lowercase hexadecimal encoding for a 32-byte hash
    * - `from_hex <../api/rfc9162/fn.from_hex.html>`_
