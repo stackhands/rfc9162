@@ -1,1 +1,0 @@
-A pack reader inflates a record to at most `MAX_BODY_LEN`, the 4 GiB less one byte a writer stores, and refuses a DEFLATE record that states a length over 1032 times the bytes it stores, the most DEFLATE expands by, before inflating any of it. The only limit was the record's own raw-length field.

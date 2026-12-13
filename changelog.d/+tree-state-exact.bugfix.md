@@ -1,1 +1,0 @@
-`TreeState::parse` accepts only the two lines `TreeState::to_text` writes. A `.state/treeState` with further lines, carriage returns or no final newline is `Error::Corrupt`; the extra bytes were ignored.

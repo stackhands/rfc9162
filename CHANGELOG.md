@@ -5,6 +5,38 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.13.0 (2026-12-13)
+
+### Features
+
+- `rfc9162-sidecar verify --since NOTE_FILE` checks that the pack's checkpoint extends a checkpoint the caller saw before: the same origin, and the same root at the same size or a larger tree whose consistency proof verifies. An older checkpoint is as validly signed as the newest, so without it a pack rolled back to an earlier snapshot verified with status 0. The check runs only when `--since` is given: a site that needs rollback detection keeps the signed checkpoint note it last accepted and passes it on every later `verify`. A shorter tree, another root at the same size, another origin or a failed consistency proof is status 1 with nothing on stdout.
+
+### Fixes
+
+- A logged run manifest whose count of replaced runs is larger than the entry can hold is refused before memory is reserved for it. The count is four bytes of the entry, and a store that names its own tree state could ask a reader for 32 GiB with one short entry.
+- A pack index whose slot start does not fit in a `u64` once the record head is added is refused as unusable, and the pack opens by reading every record. The unchecked sum overflowed: a panic in a build with overflow checks, and without them a slot outside the covered region taken as valid.
+- A pack reader inflates a record to at most `MAX_BODY_LEN`, the 4 GiB less one byte a writer stores, and refuses a DEFLATE record that states a length over 1032 times the bytes it stores, the most DEFLATE expands by, before inflating any of it. The only limit was the record's own raw-length field. Reading such a record is an `InvalidData` error that names the claimed and the stored byte counts. No pack a writer of this crate produced is refused: a writer stores at most `MAX_BODY_LEN` per record and DEFLATE cannot exceed the ratio.
+- `Head::checked_material` returns the bytes of `Head::material` and refuses a domain that holds a tab, a newline, a carriage return or another control character, and a root that is not 64 lower-case hex characters; `Head::from_material` reads signed bytes back under the same rule. `Head::material` joins its fields unchecked, so a tab in the domain gave two heads the same signed bytes; its encoding is unchanged. Nothing that calls `Head::material` is refused: a caller is protected only once its signer and its verifier call `checked_material` and `from_material`, which return `MaterialError` for such a domain or root where `material` gave bytes.
+- `Sidecar::sync_dir` and `rfc9162-sidecar sync` open the directory once and open every directory and file under it relative to the descriptor that lists it, with `O_NOFOLLOW`, on Unix. A file was read by its path after its kind came from the listing, so a path component swapped for a symbolic link while the sync ran had its target, a file outside the project, read into the log. `rfc9162-log` depends on `rustix` on Unix for these calls; the lock file already held it.
+- `TreeState::parse` accepts only the two lines `TreeState::to_text` writes. A `.state/treeState` with further lines, carriage returns or no final newline is `Error::Corrupt`; the extra bytes were ignored. A store whose `.state/treeState` was edited by hand or passed through a tool that rewrites line ends opened before and no longer opens; restore the two lines, each ended by a single newline, to open it.
+- `checkpoint::verify` and `checkpoint::verify_cosignatures` return each trusted key once: a signature line repeated in a note, or a key listed twice, no longer adds to the count, so one witness repeated cannot meet a quorum counted on the answer and `rfc9162-sidecar verify` no longer reports one key as several. A note that met a witness quorum only through a repeated cosignature line now falls short of it; the quorum needs that many distinct witness keys.
+- `rfc9162-sidecar blob HEX` checks that the bytes the pack holds hash to `HEX` before writing them to stdout or `--out`, and exits 1 when they do not. It used the store's answer as given, so a pack edited outside the tool handed out other bytes under a trusted name with status 0.
+- `rfc9162-sidecar include` refuses a child checkpoint whose origin is not the name of a trusted key that signed it, the rule `verify` and `verify-proof` apply. Under a key shared by two child logs, the checkpoint of one with its signature line renamed was logged as the other's first checkpoint. A child log whose checkpoint is signed under a key name other than its origin was included before and is now refused with status 1; re-sign the child under a key named after its origin, as `snapshot` does.
+- `rfc9162-sidecar verify --path` and `prove` look a path up through the runs the log records as entries, which the checkpoint signs, instead of the tile sidecars and manifest, which it does not. A pack whose tile manifest was edited to pass over a sealed bundle made both answer with an older entry for the path, signature and inclusion proof intact; they answer with the latest entry or fail. Both commands now exit 1 with a `find PATH` error when a run the log records is missing from the pack or does not match its logged hash, where they answered with status 0; a pack the sidecar wrote and nothing else edited is unaffected.
+- `rfc9162-sidecar verify` and `verify-proof` refuse a checkpoint whose origin is not the name of a trusted key that signed it. A signature line's key name is outside the signed text, so where one key signs two logs, the checkpoint of one with its line renamed verified as the other. Both commands now exit 1 on a checkpoint that verified before when the `--trusted` key line carries a name other than the checkpoint's origin. Checkpoints `rfc9162-sidecar snapshot` writes pass, since it signs under the origin as the key name; a site that signs with another tool names each log's key after that log's origin, one name per log.
+- `rfc9162-sidecar verify` and `verify-proof` refuse a tree size or index that does not fit in `usize` instead of truncating it. On a 32-bit target a proof for index `2^32 + i` of a tree of `2^32 + n` leaves was checked as index `i` of `n`.
+- `rfc9162-sidecar verify` prints its `verified` lines only after every check it was asked for has passed. With `--path`, a failed inclusion check exited 1 but had already printed `verified checkpoint ...` on stdout, which a caller reading the output took for success.
+
+### Documentation
+
+- Every page carries a meta description taken from its first paragraph, the figures sit on a light card in the dark theme, and the landing-page strip and keyboard focus rings are readable in it.
+- The sidecar reference now says which commands open the pack for writing and which read-only, gives the tree line fields, the keys of the prove JSON, and the include refusal of a child note with another origin; a test pins that verify and prove create nothing.
+
+### Miscellaneous
+
+- The `release` and `publish` workflows refuse a tag whose commit is not on `main` and run their jobs in the `release` environment. `publish.yml` runs only on a `v` tag and no longer has a manual trigger; `release.yml` grants `contents: write` to its one job instead of the whole workflow. `CONTRIBUTING.md` says what the ancestry check does not cover and which repository settings do.
+
+
 ## 0.12.0 (2026-12-08)
 
 ### Features

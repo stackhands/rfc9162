@@ -7,6 +7,13 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.13.0 (2026-12-13)
+
+- *Features:* Added =rfc9162-sidecar verify --since NOTE_FILE=, which refuses a pack whose checkpoint does not extend one the caller accepted before (rollback, fork, or another origin); the check runs only when the flag is given, so a site keeps the last accepted checkpoint note and passes it on every later =verify=.
+- *Fixes that refuse input accepted before:* =verify=, =verify-proof= and =include= refuse a checkpoint whose origin is not the name of a trusted key that signed it, so a key shared by two logs no longer lets one pass as the other, and a site that signs with another tool names each log's key after that log's origin. =checkpoint::verify= and =checkpoint::verify_cosignatures= count each key once, so a repeated cosignature line no longer meets a quorum. =verify --path= and =prove= look a path up through the logged runs the checkpoint signs instead of the tile manifest, and fail when a logged run is missing or does not match its hash. =TreeState::parse= refuses a =.state/treeState= with further lines, carriage returns or no final newline. A pack reader refuses a DEFLATE record that states more than 1032 times its stored bytes or more than =MAX_BODY_LEN=. =verify= and =verify-proof= refuse a tree size or index that does not fit in =usize=, and a run manifest whose replaced-run count exceeds its entry and a pack index slot that overflows are refused.
+- *Other fixes:* Added =Head::checked_material= and =Head::from_material=, which refuse a domain holding a tab, newline or other control character and a root that is not 64 lower-case hex characters; =Head::material= still accepts them, so a caller is protected once its signer and verifier switch. =rfc9162-sidecar blob= checks the bytes against the requested hash before writing them, =verify= prints its =verified= lines only after every check has passed, and =sync= opens every file relative to its directory descriptor with =O_NOFOLLOW= on Unix.
+- *Docs & CI:* Documented which sidecar commands open the pack read-only, added per-page meta descriptions and dark-theme figure backing, and made the =release= and =publish= workflows refuse a tag whose commit is not on =main= and run in the =release= environment.
+
 ** 0.12.0 (2026-12-08)
 
 - *Features:* Added canonical JSON record sealing, Ed25519 signed heads, and head-scoped inclusion and consistency proofs in =rfc9162-log=, refusing signing keys stored inside or symlinked through the log directory.
