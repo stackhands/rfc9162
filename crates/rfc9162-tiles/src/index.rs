@@ -25,7 +25,6 @@ use crate::store::TileStore;
 pub type KeyFn = Box<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
 
 /// A key function that adds no keys beyond the identity hash.
-#[must_use]
 pub fn no_keys() -> KeyFn {
     Box::new(|_| Vec::new())
 }
