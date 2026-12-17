@@ -1,0 +1,1 @@
+Pin `rust-toolchain` to `1.97.1` in the release and publish workflows so the musl targets match `rust-toolchain.toml`, and publish SLSA build provenance attestations for the static `rfc9162-sidecar` binaries and `SHA256SUMS`.

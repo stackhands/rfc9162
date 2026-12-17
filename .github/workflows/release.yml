@@ -45,7 +45,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -73,6 +73,8 @@ jobs:
     environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: The tag names a release
         run: |
@@ -105,6 +107,9 @@ jobs:
           set -eu
           (cd dist && sha256sum rfc9162-sidecar-*-linux-musl > SHA256SUMS)
           cat dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
       # Library crates (rfc9162, rfc9162-tiles, rfc9162-log) are published on
       # crates.io; this release attaches the static rfc9162-sidecar binaries.
       - name: Release notes from the changelog
