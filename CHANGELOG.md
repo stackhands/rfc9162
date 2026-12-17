@@ -5,6 +5,13 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.1 (2026-12-17)
+
+### Fixes
+
+- Pin `rust-toolchain` to `1.97.1` in the release and publish workflows so the musl targets match `rust-toolchain.toml`, and publish SLSA build provenance attestations for the static `rfc9162-sidecar` binaries and `SHA256SUMS`.
+
+
 ## 0.14.0 (2026-12-17)
 
 ### Features
