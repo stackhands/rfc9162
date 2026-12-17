@@ -1,0 +1,41 @@
+# Cocogitto release configuration for rfc9162.
+# Note: Python `cogapp` is also used by CI (`cog --check @cogfiles.txt`);
+# pre_bump_hooks keep the [workspace.dependencies] pins in sync with
+# [workspace.package] version.
+tag_prefix = "v"
+ignore_merge_commits = true
+ignore_fixup_commits = true
+# CHANGELOG.md is built by towncrier from changelog.d/.
+disable_changelog = true
+branch_whitelist = ["chore/release-*", "main"]
+
+pre_bump_hooks = [
+    "sed -i 's/^version = \"[0-9.]*\"$/version = \"{{version}}\"/' Cargo.toml",
+    "sed -i 's/version = \"[0-9.]*\" }$/version = \"{{version}}\" }/' Cargo.toml",
+    "cargo update --workspace --offline",
+    "towncrier build --version {{version}} --yes",
+]
+
+[commit_types]
+feat = { changelog_title = "Features", bump_minor = true }
+fix = { changelog_title = "Bug Fixes", bump_patch = true }
+security = { changelog_title = "Security", bump_patch = true }
+perf = { changelog_title = "Performance", bump_patch = true }
+refactor = { changelog_title = "Refactoring" }
+docs = { changelog_title = "Documentation" }
+test = { changelog_title = "Tests" }
+build = { changelog_title = "Build & Packaging" }
+ci = { changelog_title = "CI & Automation" }
+style = { changelog_title = "Code Style", omit_from_changelog = true }
+chore = { changelog_title = "Maintenance", omit_from_changelog = true }
+revert = { changelog_title = "Reverts", bump_patch = true }
+
+[changelog]
+path = "CHANGELOG.md"
+template = "remote"
+remote = "github.com"
+repository = "rfc9162"
+owner = "stackhands"
+authors = [
+    { signature = "Rohit Goswami", username = "HaoZeke" },
+]
