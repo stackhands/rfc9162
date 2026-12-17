@@ -7,6 +7,10 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.14.1 (2026-12-17)
+
+- *Fixes:* Pin =rust-toolchain= to =1.97.1= in =release.yml= and =publish.yml= so static musl targets match =rust-toolchain.toml=, and attach SLSA build provenance attestations to the static =rfc9162-sidecar= release binaries and =SHA256SUMS=.
+
 ** 0.14.0 (2026-12-17)
 
 - *Features:* Build and attach static =x86_64= and =aarch64= musl =rfc9162-sidecar= binaries with =SHA256SUMS= to tagged GitHub Releases alongside the =main=-branch tag ancestry guard.
