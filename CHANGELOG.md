@@ -5,6 +5,13 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.0 (2026-12-17)
+
+### Features
+
+- Build and attach static `x86_64` and `aarch64` musl `rfc9162-sidecar` binaries with `SHA256SUMS` to tagged GitHub Releases alongside the `main`-branch tag ancestry guard.
+
+
 ## 0.13.0 (2026-12-13)
 
 ### Features

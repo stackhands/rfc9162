@@ -11,7 +11,7 @@ The complete source lives in =docs/examples/src/bin/tutorial.rs=.
 cargo run -q -p rfc9162-docs-examples --bin tutorial
 #+end_src
 
-From a fresh crate, add =rfc9162@0.13.0=, =rfc9162-tiles@0.13.0=, =rfc9162-log@0.13.0=, and =tempfile= (see [[file:../howto/install.org][Installation]]).
+From a fresh crate, add =rfc9162@0.14.0=, =rfc9162-tiles@0.14.0=, =rfc9162-log@0.14.0=, and =tempfile= (see [[file:../howto/install.org][Installation]]).
 
 ** Write three records
 

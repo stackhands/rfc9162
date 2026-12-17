@@ -7,6 +7,11 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.14.0 (2026-12-17)
+
+- *Features:* Build and attach static =x86_64= and =aarch64= musl =rfc9162-sidecar= binaries with =SHA256SUMS= to tagged GitHub Releases alongside the =main=-branch tag ancestry guard.
+- *Maintenance:* Added =.editorconfig=, =SECURITY.md=, =cog.toml=, and =deny.toml= policy configuration.
+
 ** 0.13.0 (2026-12-13)
 
 - *Features:* Added =rfc9162-sidecar verify --since NOTE_FILE=, which refuses a pack whose checkpoint does not extend one the caller accepted before (rollback, fork, or another origin); the check runs only when the flag is given, so a site keeps the last accepted checkpoint note and passes it on every later =verify=.
