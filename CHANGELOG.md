@@ -5,6 +5,13 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.2 (2026-12-19)
+
+### Fixes
+
+- Harden log, pack, checkpoint, and sidecar verification paths against forged or truncated inputs: verify leaf inclusion bindings in `Ledger::find` and `Sidecar::found`, require consistency proofs when extending child checkpoints in `include_checkpoint`, harden pack locking and index/record bounds checks against panics and NUL bytes, remove production `unwrap`/`expect` calls across the workspace, and tighten release/publish workflow permissions.
+
+
 ## 0.14.1 (2026-12-17)
 
 ### Fixes
