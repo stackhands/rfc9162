@@ -636,7 +636,11 @@ impl SignedHead {
             root.as_bytes(),
             ts.as_bytes(),
         ] {
-            let len = u64::try_from(field.len()).expect("field length fits in u64");
+            // A field longer than `u64::MAX` cannot occur on a platform whose
+            // `usize` fits in a `u64`. An empty result does not verify.
+            let Ok(len) = u64::try_from(field.len()) else {
+                return Vec::new();
+            };
             bytes.extend_from_slice(&len.to_be_bytes());
             bytes.extend_from_slice(field);
         }
@@ -1081,6 +1085,17 @@ impl<S: TileStore> Ledger<S> {
             let line = std::str::from_utf8(&bytes)
                 .map_err(|_| Error::Format(format!("entry {at} is not UTF-8")))?;
             let parsed = parse_line(line, at)?;
+            // `inclusion` proved a leaf from its own read of the log. The
+            // record returned here is a later read and has to be that leaf.
+            let leaf = rfc9162::leaf_hash(parsed.line.as_bytes());
+            let at_usize =
+                usize::try_from(at).map_err(|_| Error::Format("index does not fit".into()))?;
+            if !rfc9162::verify_inclusion(&leaf, at_usize, head.size, &path, &head.root) {
+                return Err(Error::Format(format!(
+                    "record {at} is not the leaf proved for the head of size {} root {}",
+                    head.size, head.root
+                )));
+            }
             found.push(Found {
                 index: parsed.index,
                 id: parsed.id,

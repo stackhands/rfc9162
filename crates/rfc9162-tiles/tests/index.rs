@@ -107,8 +107,10 @@ fn a_sidecar_that_does_not_match_its_row_is_refused() {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     store.put("tile/index/000", &bytes).unwrap();
-    let reader = Reader::open(store.clone(), keys()).unwrap();
-    assert!(matches!(reader.find(b"pkg-0"), Err(Error::Corrupt { .. })));
+    let Err(err) = Reader::open(store.clone(), keys()) else {
+        panic!("expected corrupt sidecar error");
+    };
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
 }
 
 #[test]

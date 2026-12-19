@@ -236,23 +236,32 @@ fn a_parent_logs_its_children_s_checkpoints_and_refuses_an_equivocation() {
     child.put("modules/A.lua", b"a", BTreeMap::new()).unwrap();
     let first = child.snapshot(&child_signer, "example.org/stack").unwrap();
     let at = parent
-        .include_checkpoint("stacks/2026", &first, &trusted, meta("site"))
+        .include_checkpoint("stacks/2026", &first, &trusted, &[], meta("site"))
         .unwrap();
     assert_eq!(at, 0);
     child.put("modules/B.lua", b"b", BTreeMap::new()).unwrap();
     let second = child.snapshot(&child_signer, "example.org/stack").unwrap();
+    let first_size = Checkpoint::parse(&first.text).unwrap().size;
+    let proof = child
+        .log()
+        .index()
+        .unwrap()
+        .reader()
+        .consistency(first_size)
+        .unwrap()
+        .unwrap();
     parent
-        .include_checkpoint("stacks/2026", &second, &trusted, meta("site"))
+        .include_checkpoint("stacks/2026", &second, &trusted, &proof, meta("site"))
         .unwrap();
 
     // The same, older checkpoint again is not an extension; a note from a
     // key the parent does not trust is refused before anything is parsed.
     assert!(parent
-        .include_checkpoint("stacks/2026", &first, &trusted, meta("site"))
+        .include_checkpoint("stacks/2026", &first, &trusted, &[], meta("site"))
         .is_err());
     let forged = stranger.sign(&Checkpoint::new("example.org/stack", 99, [0u8; 32]));
     assert!(parent
-        .include_checkpoint("stacks/2026", &forged, &trusted, meta("site"))
+        .include_checkpoint("stacks/2026", &forged, &trusted, &[], meta("site"))
         .is_err());
 
     let site = parent.snapshot(&site_signer, "example.org/site").unwrap();
