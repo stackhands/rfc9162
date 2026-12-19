@@ -45,14 +45,10 @@ jobs:
         with:
           toolchain: 1.97.1
       # rfc9162-tiles requires rfc9162 at this version and rfc9162-log
-      # requires both, so they are packaged in that order. This job has no
-      # crates.io token and no id-token.
-      - name: Package rfc9162, rfc9162-tiles, then rfc9162-log
-        run: |
-          set -euo pipefail
-          for p in rfc9162 rfc9162-tiles rfc9162-log; do
-            cargo package --locked -p "$p"
-          done
+      # requires both, so package the workspace together to verify inter-crate
+      # builds without hitting crates.io. This job has no token and no id-token.
+      - name: Package workspace crates
+        run: cargo package --locked --workspace
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
@@ -84,19 +80,16 @@ jobs:
             echo "Cargo.toml says $crate and the tag says $TAG" >&2
             exit 1
           fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: crates
-          path: dist
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.97.1
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      # Upload the files packaged above. `--no-verify` does not compile.
+      # Package verification already ran tokenless above; `--no-verify` uploads
+      # without running build scripts or compiling under the registry token.
       # A version already on crates.io is skipped, so a run that failed
       # between two can be started again.
-      - name: Publish the packaged crates
+      - name: Publish workspace crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
@@ -107,5 +100,5 @@ jobs:
               echo "$p $version is on crates.io already"
               continue
             fi
-            cargo publish --locked --no-verify "dist/${p}-${version}.crate"
+            cargo publish --locked --no-verify -p "$p"
           done
