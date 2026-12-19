@@ -5,6 +5,13 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.3 (2026-12-19)
+
+### Fixes
+
+- Package the workspace together in the tokenless `publish` workflow job and publish each crate with `cargo publish --locked --no-verify -p` so inter-crate releases succeed on crates.io.
+
+
 ## 0.14.2 (2026-12-19)
 
 ### Fixes
