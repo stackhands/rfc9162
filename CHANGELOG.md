@@ -5,6 +5,13 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.4 (2026-12-19)
+
+### Fixes
+
+- Pass explicit `-p rfc9162 -p rfc9162-tiles -p rfc9162-log` to `cargo package` in `publish.yml` so `rfc9162-docs-examples` (`publish = false`) is not packaged.
+
+
 ## 0.14.3 (2026-12-19)
 
 ### Fixes
