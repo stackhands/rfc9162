@@ -48,7 +48,7 @@ jobs:
       # requires both, so package the workspace together to verify inter-crate
       # builds without hitting crates.io. This job has no token and no id-token.
       - name: Package workspace crates
-        run: cargo package --locked --workspace
+        run: cargo package --locked -p rfc9162 -p rfc9162-tiles -p rfc9162-log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
