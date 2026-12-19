@@ -283,16 +283,18 @@ impl<S: TileStore> Writer<S> {
         // the tree state, so nothing needs them; the narrower partials of the
         // tail's tiles are covered by the widest one, which the tree state
         // names, so only that one stays.
+        // The tree state is already durable. Failing this cleanup must not
+        // return an error: the caller would retry and append the batch again.
         for (index, _) in &sealed {
-            self.remove_partials(&entries_path(*index, TILE_WIDTH as u16))?;
+            let _ = self.remove_partials(&entries_path(*index, TILE_WIDTH as u16));
         }
         for (tile, _) in &completed {
-            self.remove_partials(&tile.path())?;
+            let _ = self.remove_partials(&tile.path());
         }
         if !self.partial.is_empty() {
             let full = entries_path(layout.full_bundles(), TILE_WIDTH as u16);
             let keep = entries_path(layout.full_bundles(), layout.partial_bundle_width());
-            self.remove_partials_but(&full, &keep)?;
+            let _ = self.remove_partials_but(&full, &keep);
         }
         for (tile, _) in self.frontier.partial_tiles() {
             let full = Tile {
@@ -300,7 +302,7 @@ impl<S: TileStore> Writer<S> {
                 index: tile.index,
                 width: TILE_WIDTH as u16,
             };
-            self.remove_partials_but(&full.path(), &tile.path())?;
+            let _ = self.remove_partials_but(&full.path(), &tile.path());
         }
         Ok(start..end)
     }
@@ -357,6 +359,12 @@ impl<S: TileStore> Writer<S> {
                     });
                 }
             }
+        }
+        if signer.name() != origin {
+            return Err(Error::Signature(format!(
+                "checkpoint origin {origin:?} is not {}",
+                signer.name()
+            )));
         }
         let note = signer.sign(&Checkpoint::new(origin, self.size(), self.root()));
         self.store.put(CHECKPOINT, note.to_text().as_bytes())?;
@@ -505,7 +513,10 @@ fn read_partial_bundle(store: &impl TileStore, frontier: &Frontier) -> Result<Ve
         .partial_tiles()
         .into_iter()
         .find(|(tile, _)| tile.level == 0)
-        .expect("a partial bundle has a partial level-0 tile");
+        .ok_or_else(|| Error::Corrupt {
+            path: path.clone(),
+            reason: "a partial bundle has no level-0 tile".to_string(),
+        })?;
     for (i, (entry, hash)) in entries.iter().zip(level0).enumerate() {
         if rfc9162::leaf_hash(entry) != *hash {
             return Err(Error::Corrupt {
@@ -644,8 +655,7 @@ impl<S: TileStore> Reader<S> {
             reason: "not UTF-8".to_string(),
         })?;
         let note = Note::parse(&text)?;
-        checkpoint::verify(&note, trusted)?;
-        let published = Checkpoint::parse(&note.text)?;
+        let (published, _) = checkpoint::verify_checkpoint(&note, trusted)?;
         if published.origin != origin {
             return Err(Error::Signature(format!(
                 "checkpoint is for {}, not {origin}",

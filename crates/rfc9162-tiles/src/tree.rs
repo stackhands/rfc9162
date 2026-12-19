@@ -182,11 +182,9 @@ impl Frontier {
             .iter()
             .enumerate()
             .filter(|(_, hashes)| !hashes.is_empty())
-            .map(|(level, hashes)| {
-                let tile = layout
-                    .partial_at(level as u8)
-                    .expect("a non-empty level has a partial tile");
-                (tile, hashes.as_slice())
+            .filter_map(|(level, hashes)| {
+                let tile = layout.partial_at(level as u8)?;
+                Some((tile, hashes.as_slice()))
             })
             .collect()
     }
@@ -324,12 +322,16 @@ impl<S: TileStore> TileHashReader<S> {
         })?;
         if !tile.is_full() {
             self.check_frontier()?;
-            return Ok(Rc::clone(
-                self.cache
-                    .borrow()
-                    .get(&(level, index))
-                    .expect("a checked frontier caches every partial tile"),
-            ));
+            let hashes = self
+                .cache
+                .borrow()
+                .get(&(level, index))
+                .map(Rc::clone)
+                .ok_or_else(|| Error::Corrupt {
+                    path: tile.path(),
+                    reason: "a checked frontier has no partial tile".to_string(),
+                })?;
+            return Ok(hashes);
         }
         let hashes = read_tile(&self.store, &tile)?;
         let parent = self.tile(level + 1, index / TILE_WIDTH)?;

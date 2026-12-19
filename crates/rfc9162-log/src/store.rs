@@ -29,8 +29,8 @@
 //!   full) stay readable; the manifest binds the file's hash, not its
 //!   format.
 //! - `runs/live`: the manifest indices of the runs a lookup goes through, one
-//!   per line, oldest first. A cache: when it is missing or stale the live set
-//!   is rebuilt from the manifest entries in the log.
+//!   per line, oldest first. A cache of the replay of the manifest log, never
+//!   the source of that set. When the bytes differ, the cache is rewritten.
 //!
 //! A manifest entry starts with `MANIFEST_MAGIC`, carries no lookup keys and,
 //! when shared, lies in the entry range of the run sealed after it.
@@ -98,6 +98,17 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
+fn copy_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Error> {
+    let mut out = [0u8; N];
+    if bytes.len() != N {
+        return Err(Error::Tampered {
+            what: "manifest entry",
+        });
+    }
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     let len = u16::try_from(bytes.len()).map_err(|_| Error::Tree("key over 65535 bytes"))?;
     out.extend_from_slice(&len.to_be_bytes());
@@ -139,15 +150,21 @@ impl<'a> Cursor<'a> {
     }
     fn u64(&mut self) -> Result<u64, Error> {
         let b = self.take(8)?;
-        Ok(u64::from_be_bytes(b.try_into().expect("eight bytes")))
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(b);
+        Ok(u64::from_be_bytes(buf))
     }
     fn u32(&mut self) -> Result<u32, Error> {
         let b = self.take(4)?;
-        Ok(u32::from_be_bytes(b.try_into().expect("four bytes")))
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(b);
+        Ok(u32::from_be_bytes(buf))
     }
     fn bytes(&mut self) -> Result<&'a [u8], Error> {
         let b = self.take(2)?;
-        let len = u16::from_be_bytes(b.try_into().expect("two bytes")) as usize;
+        let mut buf = [0u8; 2];
+        buf.copy_from_slice(b);
+        let len = u16::from_be_bytes(buf) as usize;
         self.take(len)
     }
     /// A LEB128 varint of at most ten bytes whose value fits in a `u64`.
@@ -226,9 +243,9 @@ impl Logged {
         let hi = c.u64()?;
         let key_lo = c.bytes()?.to_vec();
         let key_hi = c.bytes()?.to_vec();
-        let run_hash: [u8; 32] = c.take(32)?.try_into().expect("32 bytes");
+        let run_hash = copy_array::<32>(c.take(32)?)?;
         let data_size = c.u64()?;
-        let data_root: [u8; 32] = c.take(32)?.try_into().expect("32 bytes");
+        let data_root = copy_array::<32>(c.take(32)?)?;
         let n = c.u32()?;
         // Each replaced index takes eight bytes, so a count the rest of the
         // entry cannot hold is refused before anything is allocated for it.
@@ -333,6 +350,30 @@ impl Blocks {
         self.index
             .partition_point(|b| b.first.as_slice() < lo)
             .saturating_sub(1)
+    }
+
+    /// Every pair, in block order, after the invariant `from` binary-searches:
+    /// the last key of block i is at most the first key of block i + 1. Equal
+    /// keys may cross a block boundary; a later key must not.
+    fn pairs_checked(&self) -> Result<Vec<(Vec<u8>, u64)>, Error> {
+        let what = "run file";
+        let mut out = Vec::new();
+        let mut prev_last: Option<Vec<u8>> = None;
+        for b in 0..self.index.len() {
+            let decoded = self.decode(b)?;
+            let Some((first, _)) = decoded.first() else {
+                return Err(Error::Tampered { what });
+            };
+            if prev_last
+                .as_ref()
+                .is_some_and(|prev| prev.as_slice() > first.as_slice())
+            {
+                return Err(Error::Tampered { what });
+            }
+            prev_last = decoded.last().map(|(key, _)| key.clone());
+            out.extend(decoded);
+        }
+        Ok(out)
     }
 }
 
@@ -443,16 +484,21 @@ impl Run {
             start += bytes;
         }
         let len = usize::try_from(c.varint()?).map_err(|_| Error::Tampered { what })?;
-        let filter = Bloom::from_bytes(c.take(len)?).map_err(|_| Error::Tampered { what })?;
+        let filter_bytes = c.take(len)?;
+        let filter = Bloom::from_bytes(filter_bytes).map_err(|_| Error::Tampered { what })?;
         c.done()?;
+        let blocks = Blocks {
+            lo,
+            hi,
+            body: blob,
+            index,
+        };
+        let pairs = blocks.pairs_checked()?;
+        Self::check_key_bounds(expect, &pairs)?;
+        Self::check_filter(&pairs, filter_bytes)?;
         Ok(Self {
             pairs: Vec::new(),
-            blocks: Some(Blocks {
-                lo,
-                hi,
-                body: blob,
-                index,
-            }),
+            blocks: Some(blocks),
             filter,
         })
     }
@@ -585,13 +631,50 @@ impl Run {
         }
         let len = if v2 { c.varint()? } else { u64::from(c.u32()?) };
         let len = usize::try_from(len).map_err(|_| Error::Tampered { what })?;
-        let filter = Bloom::from_bytes(c.take(len)?).map_err(|_| Error::Tampered { what })?;
+        let filter_bytes = c.take(len)?;
+        let filter = Bloom::from_bytes(filter_bytes).map_err(|_| Error::Tampered { what })?;
         c.done()?;
+        Self::check_key_bounds(expect, &pairs)?;
+        Self::check_filter(&pairs, filter_bytes)?;
         Ok(Self {
             pairs,
             blocks: None,
             filter,
         })
+    }
+
+    /// `key_lo`/`key_hi` are the first and last pair keys, or both empty.
+    fn check_key_bounds(expect: &RunManifest, pairs: &[(Vec<u8>, u64)]) -> Result<(), Error> {
+        let what = "run file";
+        if expect.key_lo.as_slice() > expect.key_hi.as_slice() {
+            return Err(Error::Tampered { what });
+        }
+        match (pairs.first(), pairs.last()) {
+            (Some((lo, _)), Some((hi, _))) => {
+                if lo.as_slice() != expect.key_lo.as_slice()
+                    || hi.as_slice() != expect.key_hi.as_slice()
+                {
+                    return Err(Error::Tampered { what });
+                }
+                Ok(())
+            }
+            _ => {
+                if expect.key_lo.is_empty() && expect.key_hi.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::Tampered { what })
+                }
+            }
+        }
+    }
+
+    /// The stored filter must be exactly `Bloom::build` over the pair keys.
+    fn check_filter(pairs: &[(Vec<u8>, u64)], stored: &[u8]) -> Result<(), Error> {
+        let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| k.as_slice()).collect();
+        if Bloom::build(&keys, BITS_PER_KEY).to_bytes().as_slice() != stored {
+            return Err(Error::Tampered { what: "run file" });
+        }
+        Ok(())
     }
 
     /// The entry indices recorded for `key`, as the unit tests read them.
@@ -651,42 +734,26 @@ fn contiguous(runs: &[RunManifest]) -> bool {
 }
 
 /// The live runs whose manifests sit below `size` in the manifest log: the
-/// cache at `runs/live` when every line names a manifest entry below `size`
-/// and the runs are contiguous, else a rebuild from the manifest entries in
-/// `0..size` with the replacements applied. The flag says whether it was
-/// rebuilt.
+/// replay of `0..size` with replacements applied. `runs/live` is only that
+/// replay's canonical index list: it is never the source of the set. The flag
+/// says the cache bytes differed and must be rewritten.
 fn load_live<S: TileStore>(
     manifests: &Reader<S>,
     size: u64,
     shared: bool,
 ) -> Result<(Vec<RunManifest>, bool), Error> {
-    if let Some(bytes) = manifests.store().get(LIVE)? {
-        let text = String::from_utf8_lossy(&bytes);
-        let mut runs = Vec::new();
-        let mut ok = true;
-        for line in text.lines().filter(|l| !l.is_empty()) {
-            let Ok(index) = line.parse::<u64>() else {
-                ok = false;
-                break;
-            };
-            if index >= size {
-                ok = false;
-                break;
-            }
-            match manifests.get(index)? {
-                Some(entry) if entry.starts_with(MANIFEST_MAGIC) => {
-                    runs.push(Logged::decode(&entry, index, shared)?.run);
-                }
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok && contiguous(&runs) {
-            return Ok((runs, false));
-        }
-    }
+    let runs = replay_live(manifests, size, shared)?;
+    let cached = manifests.store().get(LIVE)?;
+    let fresh = live_text(&runs)?;
+    let matches = cached.as_deref() == Some(fresh.as_bytes());
+    Ok((runs, !matches))
+}
+
+fn replay_live<S: TileStore>(
+    manifests: &Reader<S>,
+    size: u64,
+    shared: bool,
+) -> Result<Vec<RunManifest>, Error> {
     let mut runs: Vec<RunManifest> = Vec::new();
     for index in 0..size {
         let Some(entry) = manifests.get(index)? else {
@@ -707,10 +774,11 @@ fn load_live<S: TileStore>(
     if !contiguous(&runs) {
         return Err(Error::Tree("logged runs do not cover the sealed range"));
     }
-    Ok((runs, true))
+    Ok(runs)
 }
 
-fn save_live(store: &impl TileStore, runs: &[RunManifest]) -> Result<(), Error> {
+/// Canonical `runs/live` body: one manifest index per line, oldest first.
+fn live_text(runs: &[RunManifest]) -> Result<String, Error> {
     let mut text = String::new();
     for run in runs {
         let index = run
@@ -719,8 +787,71 @@ fn save_live(store: &impl TileStore, runs: &[RunManifest]) -> Result<(), Error> 
         text.push_str(&index.to_string());
         text.push('\n');
     }
-    store.put(LIVE, text.as_bytes())?;
+    Ok(text)
+}
+
+fn save_live(store: &impl TileStore, runs: &[RunManifest]) -> Result<(), Error> {
+    store.put(LIVE, live_text(runs)?.as_bytes())?;
     Ok(())
+}
+
+/// Prefix of `live` whose entries sit in the opened data tree and whose
+/// manifest names that tree's root at the size it recorded. A run past the
+/// opened tree is not usable. A run inside it that does not prove its
+/// `data_root` is refused.
+fn bind_split_runs<S: TileStore>(
+    data: &Reader<S>,
+    data_root: [u8; 32],
+    manifests: &Reader<S>,
+    live: Vec<RunManifest>,
+) -> Result<Vec<RunManifest>, Error> {
+    let mut kept = Vec::new();
+    for run in live {
+        if *run.entries.end() >= data.size() {
+            break;
+        }
+        let index = run
+            .manifest_index
+            .ok_or(Error::Tree("live run without a manifest index"))?;
+        let Some(entry) = manifests.get(index)? else {
+            return Err(Error::Tree("entry missing below the tree size"));
+        };
+        let logged = Logged::decode(&entry, index, false)?;
+        if *logged.run.entries.end() >= logged.data_size
+            || !split_root_matches(data, data_root, &logged)?
+        {
+            return Err(Error::Tampered {
+                what: "manifest entry",
+            });
+        }
+        kept.push(run);
+    }
+    Ok(kept)
+}
+
+fn split_root_matches<S: TileStore>(
+    data: &Reader<S>,
+    opened_root: [u8; 32],
+    logged: &Logged,
+) -> Result<bool, Error> {
+    if logged.data_size == 0 || logged.data_size > data.size() {
+        return Ok(false);
+    }
+    if logged.data_size == data.size() {
+        return Ok(logged.data_root == opened_root);
+    }
+    let consistency = data.consistency(logged.data_size)?.ok_or(Error::Tree(
+        "no consistency path from the manifest's data size",
+    ))?;
+    let old_size = usize::try_from(logged.data_size).map_err(|_| Error::Tree("size over usize"))?;
+    let new_size = usize::try_from(data.size()).map_err(|_| Error::Tree("size over usize"))?;
+    Ok(rfc9162::verify_consistency(
+        old_size,
+        &rfc9162::hex(&logged.data_root),
+        new_size,
+        &rfc9162::hex(&opened_root),
+        &consistency,
+    ))
 }
 
 /// Lookups at tree sizes and roots the caller trusts, without the writer
@@ -778,11 +909,7 @@ impl<S: TileStore> Index<S> {
         let data = Reader::at(data_store, data_size, data_root, tiles_keys(&keys))?;
         let manifests = Reader::at(index_store, index_size, index_root, tiles_keys(&keys))?;
         let (live, _) = load_live(&manifests, index_size, false)?;
-        // A run that indexes entries past this data tree is not usable here.
-        let live = live
-            .into_iter()
-            .take_while(|run| *run.entries.end() < data_size)
-            .collect();
+        let live = bind_split_runs(&data, data_root, &manifests, live)?;
         Ok(Self {
             data,
             manifests: Some(manifests),
@@ -905,10 +1032,11 @@ impl<S: TileStore> Index<S> {
         self.require_coverage()?;
         let mut found = Vec::new();
         for run in &self.live {
+            let decoded = self.run(run)?;
             if key < run.key_lo.as_slice() || key > run.key_hi.as_slice() {
                 continue;
             }
-            for index in self.run(run)?.lookup(key)? {
+            for index in decoded.lookup(key)? {
                 found.push(self.located(index, Some(run))?);
             }
         }
@@ -926,10 +1054,11 @@ impl<S: TileStore> Index<S> {
         self.require_coverage()?;
         let mut hits: Vec<(Vec<u8>, u64, Option<usize>)> = Vec::new();
         for (n, run) in self.live.iter().enumerate() {
+            let decoded = self.run(run)?;
             if run.key_hi.as_slice() < *range.start() || run.key_lo.as_slice() > *range.end() {
                 continue;
             }
-            for (k, index) in self.run(run)?.pairs_in(&range)? {
+            for (k, index) in decoded.pairs_in(&range)? {
                 hits.push((k, index, Some(n)));
             }
         }
@@ -1086,15 +1215,12 @@ impl<S: TileStore> Store<S> {
         )?;
         let (live, rebuilt) = load_live(&reader, writer.size(), shared)?;
         drop(reader);
-        if rebuilt {
-            save_live(self.manifest_store(), &live)?;
-        }
         self.live = live;
+        if rebuilt {
+            save_live(self.manifest_store(), &self.live)?;
+        }
+        self.repair_live_runs()?;
         Ok(())
-    }
-
-    fn last_sealed(&self) -> Option<u64> {
-        self.live.last().map(|r| *r.entries.end())
     }
 
     fn log_run(
@@ -1104,15 +1230,26 @@ impl<S: TileStore> Store<S> {
         replaced: Vec<u64>,
     ) -> Result<RunManifest, Error> {
         let bytes = Run::encode_blocks(&entries, &pairs)?;
+        let run_hash = identity(&bytes);
         let path = run_path(&entries);
-        let store = self.manifest_store();
-        // A seal or compaction whose manifest append failed, or was cut short
-        // by a crash, left its run file behind: the same bytes are that run,
-        // which only the manifest makes part of the log.
-        if !store.create_new(&path, &bytes)? && store.get(&path)?.as_deref() != Some(&bytes[..]) {
+        let on_disk = self.manifest_store().get(&path)?;
+        let other_hash = on_disk.as_ref().and_then(|existing| {
+            (existing.as_slice() != bytes.as_slice()).then(|| identity(existing.as_slice()))
+        });
+        let (same, other_committed) = self.find_committed(&entries, &run_hash, other_hash)?;
+        // A different committed run owns these bytes. A torn or missing file
+        // has no such manifest and is rewritten. An already-logged manifest
+        // for these exact bytes is restored and not appended again.
+        if other_committed {
             return Err(Error::Tree(
                 "another run for that entry range is already stored",
             ));
+        }
+        if on_disk.as_deref() != Some(bytes.as_slice()) {
+            self.manifest_store().put(&path, &bytes)?;
+        }
+        if let Some(run) = same {
+            return Ok(run);
         }
         let (key_lo, key_hi) = match (pairs.first(), pairs.last()) {
             (Some(first), Some(last)) => (first.0.clone(), last.0.clone()),
@@ -1122,7 +1259,7 @@ impl<S: TileStore> Store<S> {
             entries,
             key_lo,
             key_hi,
-            run_hash: identity(&bytes),
+            run_hash,
             manifest_index: None,
         };
         let logged = Logged {
@@ -1158,7 +1295,7 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
     fn seal(&mut self) -> Result<RunManifest, Error> {
         let index = self.index()?;
         index.require_coverage()?;
-        let lo = self.last_sealed().map_or(0, |last| last + 1);
+        let lo = index.last_sealed().map_or(0, |last| last + 1);
         let size = self.data.size();
         if lo >= size {
             return Err(Error::Tree("nothing to seal"));
@@ -1173,20 +1310,22 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
         pairs.sort();
         pairs.dedup();
         let run = self.log_run(lo..=size - 1, pairs, Vec::new())?;
-        self.live.push(run.clone());
-        save_live(self.manifest_store(), &self.live)?;
+        self.reload_live()?;
         Ok(run)
     }
 
     fn compact(&mut self) -> Result<Compaction, Error> {
         let index = self.index()?;
         index.require_coverage()?;
-        if self.live.len() < 2 {
+        let live = index.live_runs().to_vec();
+        if live.len() < 2 {
             return Err(Error::Tree("fewer than two runs to compact"));
         }
+        let lo = *live[0].entries.start();
+        let hi = *live[live.len() - 1].entries.end();
         let mut merged: BTreeSet<(Vec<u8>, u64)> = BTreeSet::new();
         let mut replaced = Vec::new();
-        for run in &self.live {
+        for run in &live {
             merged.extend(index.run(run)?.all_pairs()?);
             replaced.push(
                 run.manifest_index
@@ -1194,12 +1333,11 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
             );
         }
         drop(index);
-        let lo = *self.live[0].entries.start();
-        let hi = *self.live[self.live.len() - 1].entries.end();
         let run = self.log_run(lo..=hi, merged.into_iter().collect(), replaced.clone())?;
-        let written = run.manifest_index.expect("logged");
-        self.live = vec![run];
-        save_live(self.manifest_store(), &self.live)?;
+        let written = run
+            .manifest_index
+            .ok_or(Error::Tree("logged run has no manifest index"))?;
+        self.reload_live()?;
         Ok(Compaction { replaced, written })
     }
 
@@ -1244,6 +1382,93 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
     }
 }
 
+impl<S: TileStore> Store<S> {
+    /// A logged manifest with this entry range and `run_hash`, and whether
+    /// `other_hash` is some other manifest's run hash.
+    fn find_committed(
+        &self,
+        entries: &RangeInclusive<u64>,
+        run_hash: &[u8; 32],
+        other_hash: Option<[u8; 32]>,
+    ) -> Result<(Option<RunManifest>, bool), Error> {
+        let shared = self.manifests.is_none();
+        let writer = self.manifest_writer();
+        let size = writer.size();
+        let root = writer.root();
+        let reader = Reader::at(writer.store(), size, root, tiles_keys(&self.keys))?;
+        let mut same = None;
+        let mut other = false;
+        for index in 0..size {
+            let Some(entry) = reader.get(index)? else {
+                return Err(Error::Tree("entry missing below the tree size"));
+            };
+            if !entry.starts_with(MANIFEST_MAGIC) {
+                continue;
+            }
+            let logged = Logged::decode(&entry, index, shared)?;
+            let hash = logged.run.run_hash;
+            let same_range = *logged.run.entries.start() == *entries.start()
+                && *logged.run.entries.end() == *entries.end();
+            if other_hash.is_some_and(|want| hash == want) {
+                other = true;
+            }
+            if same.is_none() && same_range && hash == *run_hash {
+                same = Some(logged.run);
+            }
+        }
+        Ok((same, other))
+    }
+
+    /// Canonical v3 bytes for the data entries in `entries`.
+    fn rebuild_run(&self, entries: &RangeInclusive<u64>) -> Result<Vec<u8>, Error> {
+        let data = Reader::at(
+            self.data.store(),
+            self.data.size(),
+            self.data.root(),
+            tiles_keys(&self.keys),
+        )?;
+        let mut pairs = Vec::new();
+        for index in *entries.start()..=*entries.end() {
+            let Some(entry) = data.get(index)? else {
+                return Err(Error::Tree("entry missing below the tree size"));
+            };
+            if entry.starts_with(MANIFEST_MAGIC) {
+                continue;
+            }
+            pairs.push((identity(&entry).to_vec(), index));
+            for key in (self.keys)(&entry) {
+                pairs.push((key, index));
+            }
+        }
+        pairs.sort();
+        pairs.dedup();
+        Run::encode_blocks(entries, &pairs)
+    }
+
+    /// Rewrites a live run file that is missing or whose bytes are not the
+    /// manifest hash, when the data entries still encode to that hash. A hash
+    /// the entries do not reproduce is tampering, not a torn write.
+    fn repair_live_runs(&mut self) -> Result<(), Error> {
+        let runs = self.live.clone();
+        for run in &runs {
+            let path = run_path(&run.entries);
+            let intact = match self.manifest_store().get(&path)? {
+                Some(bytes) => identity(&bytes) == run.run_hash,
+                None => false,
+            };
+            if intact {
+                continue;
+            }
+            let bytes = self.rebuild_run(&run.entries)?;
+            if identity(&bytes) != run.run_hash {
+                return Err(Error::Tampered { what: "run file" });
+            }
+            self.manifest_store().put(&path, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
 impl From<rfc9162_tiles::Error> for Error {
     fn from(e: rfc9162_tiles::Error) -> Self {
         match e {
@@ -1281,11 +1506,19 @@ mod tests {
         pairs
     }
 
-    fn manifest(entries: RangeInclusive<u64>, bytes: &[u8]) -> RunManifest {
+    fn manifest(
+        entries: RangeInclusive<u64>,
+        bytes: &[u8],
+        pairs: &[(Vec<u8>, u64)],
+    ) -> RunManifest {
+        let (key_lo, key_hi) = match (pairs.first(), pairs.last()) {
+            (Some((lo, _)), Some((hi, _))) => (lo.clone(), hi.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
         RunManifest {
             entries,
-            key_lo: Vec::new(),
-            key_hi: Vec::new(),
+            key_lo,
+            key_hi,
             run_hash: identity(bytes),
             manifest_index: None,
         }
@@ -1297,7 +1530,7 @@ mod tests {
         let pairs = pairs();
         let bytes = Run::encode(&entries, &pairs).unwrap();
         assert!(bytes.starts_with(RUN_MAGIC));
-        let run = Run::decode(&bytes, &manifest(entries, &bytes)).unwrap();
+        let run = Run::decode(&bytes, &manifest(entries, &bytes, &pairs)).unwrap();
         assert_eq!(run.pairs, pairs);
         assert_eq!(run.indices_of(b"target=x86_64/amd/zen3").len(), 100);
         assert!(run.indices_of(b"target=x86_64/amd/zen5").is_empty());
@@ -1308,7 +1541,7 @@ mod tests {
         let entries = 1000..=1299;
         let pairs = pairs();
         let bytes = Run::encode_v1(&entries, &pairs).unwrap();
-        let run = Run::decode(&bytes, &manifest(entries, &bytes)).unwrap();
+        let run = Run::decode(&bytes, &manifest(entries, &bytes, &pairs)).unwrap();
         assert_eq!(run.pairs, pairs);
     }
 
@@ -1333,7 +1566,7 @@ mod tests {
         bytes.push(b'k');
         put_varint(&mut bytes, 0);
         put_varint(&mut bytes, 0);
-        let expect = manifest(entries, &bytes);
+        let expect = manifest(entries, &bytes, &[]);
         assert!(matches!(
             Run::decode(&bytes, &expect),
             Err(Error::Tampered { .. })
@@ -1349,7 +1582,7 @@ mod tests {
         // Rewrite the header so lo and hi match the manifest while the
         // pair's offset of 5 lands on 15, outside 10..=11.
         patched[RUN_MAGIC.len() + 8..RUN_MAGIC.len() + 16].copy_from_slice(&11u64.to_be_bytes());
-        let expect = manifest(entries, &patched);
+        let expect = manifest(entries, &patched, &[]);
         assert!(matches!(
             Run::decode(&patched, &expect),
             Err(Error::Tampered { .. })
@@ -1408,11 +1641,19 @@ mod tests {
 mod block_tests {
     use super::*;
 
-    fn manifest(entries: RangeInclusive<u64>, bytes: &[u8]) -> RunManifest {
+    fn manifest(
+        entries: RangeInclusive<u64>,
+        bytes: &[u8],
+        pairs: &[(Vec<u8>, u64)],
+    ) -> RunManifest {
+        let (key_lo, key_hi) = match (pairs.first(), pairs.last()) {
+            (Some((lo, _)), Some((hi, _))) => (lo.clone(), hi.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
         RunManifest {
             entries,
-            key_lo: Vec::new(),
-            key_hi: Vec::new(),
+            key_lo,
+            key_hi,
             run_hash: identity(bytes),
             manifest_index: None,
         }
@@ -1440,7 +1681,7 @@ mod block_tests {
     fn v3(pairs: &[(Vec<u8>, u64)]) -> Run {
         let bytes = Run::encode_blocks(&(0..=999), pairs).unwrap();
         assert!(bytes.starts_with(RUN_MAGIC_V3));
-        Run::decode(&bytes, &manifest(0..=999, &bytes)).unwrap()
+        Run::decode(&bytes, &manifest(0..=999, &bytes, pairs)).unwrap()
     }
 
     fn brute(pairs: &[(Vec<u8>, u64)], lo: &[u8], hi: &[u8]) -> Vec<(Vec<u8>, u64)> {
@@ -1505,7 +1746,7 @@ mod block_tests {
     fn v2_and_v3_answer_alike() {
         let pairs = pairs();
         let bytes = Run::encode(&(0..=999), &pairs).unwrap();
-        let old = Run::decode(&bytes, &manifest(0..=999, &bytes)).unwrap();
+        let old = Run::decode(&bytes, &manifest(0..=999, &bytes, &pairs)).unwrap();
         let new = v3(&pairs);
         for key in [&b"module=hot"[..], b"module=m0001", b"target=t0", b"nope"] {
             assert_eq!(old.lookup(key).unwrap(), new.lookup(key).unwrap());
@@ -1516,7 +1757,7 @@ mod block_tests {
     fn a_tampered_block_is_refused_when_read() {
         let pairs = pairs();
         let bytes = Run::encode_blocks(&(0..=999), &pairs).unwrap();
-        let run = Run::decode(&bytes, &manifest(0..=999, &bytes)).unwrap();
+        let run = Run::decode(&bytes, &manifest(0..=999, &bytes, &pairs)).unwrap();
         let mut blocks = run.blocks.unwrap();
         let b = blocks.index.len() / 2;
         let at = blocks.index[b].start;
@@ -1532,7 +1773,7 @@ mod block_tests {
         let at = RUN_MAGIC_V3.len() + 16;
         assert_eq!(&bytes[at..at + 2], &[0xd0, 0x0f]);
         bytes[at] = 0xcf;
-        let expect = manifest(0..=999, &bytes);
+        let expect = manifest(0..=999, &bytes, &[]);
         assert!(matches!(
             Run::decode(&bytes, &expect),
             Err(Error::Tampered { .. })

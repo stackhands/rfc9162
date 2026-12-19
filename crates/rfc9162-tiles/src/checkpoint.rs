@@ -100,6 +100,7 @@ impl Checkpoint {
             .next()
             .filter(|l| !l.is_empty())
             .ok_or_else(|| Error::Format("checkpoint has no origin".to_string()))?;
+        check_name(origin).map_err(|_| Error::Format(format!("origin {origin:?}")))?;
         let size = lines
             .next()
             .ok_or_else(|| Error::Format("checkpoint has no size".to_string()))?;
@@ -271,18 +272,26 @@ impl Signer {
     }
 
     /// The note over `checkpoint` with this key's signature line.
+    ///
+    /// A checkpoint whose origin is not this key's name is returned with no
+    /// signature line. A log key must not authenticate a different origin.
     #[must_use]
     pub fn sign(&self, checkpoint: &Checkpoint) -> Note {
         let text = checkpoint.to_text();
-        let signature = self.key.sign(text.as_bytes());
-        Note {
-            text,
-            signatures: vec![NoteSignature {
+        let signatures = if Checkpoint::parse(&text)
+            .ok()
+            .is_some_and(|parsed| parsed.origin == self.name)
+        {
+            let signature = self.key.sign(text.as_bytes());
+            vec![NoteSignature {
                 name: self.name.clone(),
                 key_id: self.key_id,
                 payload: signature.to_bytes().to_vec(),
-            }],
-        }
+            }]
+        } else {
+            Vec::new()
+        };
+        Note { text, signatures }
     }
 }
 
@@ -322,7 +331,9 @@ impl Verifier {
         let bytes = base64::decode(encoded)
             .filter(|b| b.len() == 33)
             .ok_or_else(|| Error::Format(format!("verifier key {text:?}")))?;
-        let key = VerifyingKey::from_bytes(bytes[1..].try_into().expect("32 bytes"))
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&bytes[1..]);
+        let key = VerifyingKey::from_bytes(&key_bytes)
             .map_err(|e| Error::Format(format!("verifier key: {e}")))?;
         let verifier = Self::new(name, bytes[0], key)?;
         if id_hex.len() != 8 || rfc9162::hex(&verifier.key_id) != id_hex.to_ascii_lowercase() {
@@ -405,6 +416,26 @@ pub fn verify<'a>(note: &Note, trusted: &'a [Verifier]) -> Result<Vec<&'a Verifi
     Ok(verified)
 }
 
+/// Parses `note` as a canonical checkpoint and verifies its log signatures
+/// against `trusted`, additionally requiring every verified log key's name to
+/// equal the checkpoint's origin.
+pub fn verify_checkpoint<'a>(
+    note: &Note,
+    trusted: &'a [Verifier],
+) -> Result<(Checkpoint, Vec<&'a Verifier>)> {
+    let checkpoint = Checkpoint::parse(&note.text)?;
+    let verified = verify(note, trusted)?;
+    for key in &verified {
+        if checkpoint.origin != key.name {
+            return Err(Error::Signature(format!(
+                "checkpoint is for {}, not the signing key {}",
+                checkpoint.origin, key.name
+            )));
+        }
+    }
+    Ok((checkpoint, verified))
+}
+
 /// A witness cosignature on a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cosignature {
@@ -449,7 +480,9 @@ pub fn verify_cosignatures(note: &Note, witnesses: &[Verifier]) -> Result<Vec<Co
             let (stamp, signature) = sig.payload.split_at_checked(8).ok_or_else(|| {
                 Error::Signature(format!("{}: cosignature payload is short", witness.name))
             })?;
-            let timestamp = u64::from_be_bytes(stamp.try_into().expect("eight bytes"));
+            let mut stamp_bytes = [0u8; 8];
+            stamp_bytes.copy_from_slice(stamp);
+            let timestamp = u64::from_be_bytes(stamp_bytes);
             witness.check(&cosignature_message(&note.text, timestamp), signature)?;
             if seen.contains(&witness) {
                 continue;

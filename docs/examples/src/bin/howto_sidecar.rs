@@ -110,6 +110,7 @@ fn main() {
             "stacks/2026",
             &child_note,
             &[signer("example.org/stack", 8).verifier()],
+            &[],
             meta("site"),
         )
         .expect("include");

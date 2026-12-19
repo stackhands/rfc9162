@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use rfc9162_tiles::checkpoint::verify;
+use rfc9162_tiles::checkpoint::verify_checkpoint;
 use rfc9162_tiles::{Checkpoint, Note, Signer, TileStore, Verifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -162,11 +162,7 @@ impl<S: TileStore> Sidecar<S> {
         check_path(path)?;
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let hex = rfc9162::hex(&digest);
-        let store = self.log.writer().store();
-        let at = blob_path(&hex);
-        if !store.exists(&at)? {
-            store.put(&at, bytes)?;
-        }
+        self.store_blob(&hex, bytes)?;
         let change = Change {
             sidecar: 1,
             op: Op::Put,
@@ -199,6 +195,31 @@ impl<S: TileStore> Sidecar<S> {
     fn append_change(&mut self, change: &Change) -> Result<u64, Error> {
         let line = serde_json::to_vec(change).map_err(|_| Error::Tree("change does not encode"))?;
         self.log.append(&line)
+    }
+
+    /// Stores `bytes` at `blob/<hex>` unless that object already hashes to `hex`.
+    /// A torn or substituted body is replaced. Ok means a read-back hashed to `hex`.
+    fn store_blob(&self, hex: &str, bytes: &[u8]) -> Result<(), Error> {
+        let store = self.log.writer().store();
+        let at = blob_path(hex);
+        let intact = match store.get(&at)? {
+            Some(existing) => {
+                let digest: [u8; 32] = Sha256::digest(&existing).into();
+                rfc9162::hex(&digest) == hex
+            }
+            None => false,
+        };
+        if !intact {
+            store.put(&at, bytes)?;
+            let Some(written) = store.get(&at)? else {
+                return Err(Error::Tampered { what: "blob" });
+            };
+            let digest: [u8; 32] = Sha256::digest(&written).into();
+            if rfc9162::hex(&digest) != hex {
+                return Err(Error::Tampered { what: "blob" });
+            }
+        }
+        Ok(())
     }
 
     /// The bytes of the blob `hex` names, checked against the hash, or
@@ -247,6 +268,8 @@ impl<S: TileStore> Sidecar<S> {
     }
 
     fn found(&self, located: Vec<Located>) -> Result<Vec<Found>, Error> {
+        let root = rfc9162::hex(&self.root());
+        let tree_size = self.log.size();
         let index_view = self.log.index()?;
         let mut out = Vec::with_capacity(located.len());
         for item in located {
@@ -255,6 +278,22 @@ impl<S: TileStore> Sidecar<S> {
                 .reader()
                 .get(index)?
                 .ok_or(Error::Tree("a located entry is missing"))?;
+            let leaf = rfc9162::leaf_hash(&bytes);
+            let proof_index =
+                usize::try_from(index).map_err(|_| Error::Tree("index does not fit"))?;
+            let proof_size = usize::try_from(item.entry.tree_size)
+                .map_err(|_| Error::Tree("tree size does not fit"))?;
+            if item.entry.tree_size != tree_size
+                || !rfc9162::verify_inclusion(
+                    &leaf,
+                    proof_index,
+                    proof_size,
+                    &item.entry.path,
+                    &root,
+                )
+            {
+                return Err(Error::Tampered { what: "entry" });
+            }
             let change = decode(&bytes).ok_or(Error::Tree("a located entry is not a change"))?;
             out.push(Found {
                 index,
@@ -302,20 +341,36 @@ impl<S: TileStore> Sidecar<S> {
     /// Logs a child project's signed checkpoint under `path`, so this log's
     /// next checkpoint signs the child's. The note has to carry a signature
     /// from one of `trusted`, and it has to extend the child's last logged
-    /// checkpoint: a smaller size, or the same size with another root, is
-    /// refused as an equivocation. The note is kept whole, so a reader
-    /// re-verifies it from the entry.
+    /// checkpoint. A smaller size, or the same size with another root, is
+    /// refused. When the new tree is larger and the previous size is not
+    /// zero, `proof` must pass `rfc9162::verify_consistency` against the
+    /// previous note, which is signature-checked again before it is used.
+    /// The note is kept whole, so a reader re-verifies it from the entry.
     pub fn include_checkpoint(
         &mut self,
         path: &str,
         note: &Note,
         trusted: &[Verifier],
+        proof: &[[u8; 32]],
         meta: BTreeMap<String, String>,
     ) -> Result<u64, Error> {
         check_path(path)?;
-        verify(note, trusted)?;
-        let checkpoint = Checkpoint::parse(&note.text)?;
-        if let Some((_, last)) = self.checkpoints(path)?.last() {
+        let (checkpoint, _) = verify_checkpoint(note, trusted)?;
+        let mut previous_text: Option<String> = None;
+        for found in self.history(path)? {
+            if found.change.op != Op::Checkpoint {
+                continue;
+            }
+            let text = found
+                .change
+                .note
+                .as_deref()
+                .ok_or(Error::Tree("a checkpoint entry has no note"))?;
+            previous_text = Some(text.to_string());
+        }
+        if let Some(text) = previous_text {
+            let previous = Note::parse(&text)?;
+            let (last, _) = verify_checkpoint(&previous, trusted)?;
             if last.origin != checkpoint.origin {
                 return Err(Error::Tree("a child checkpoint names another origin"));
             }
@@ -325,6 +380,23 @@ impl<S: TileStore> Sidecar<S> {
                 return Err(Error::Tree(
                     "a child checkpoint does not extend the one logged",
                 ));
+            }
+            if checkpoint.size > last.size && last.size > 0 {
+                let old_size = usize::try_from(last.size)
+                    .map_err(|_| Error::Tree("a child checkpoint size does not fit"))?;
+                let new_size = usize::try_from(checkpoint.size)
+                    .map_err(|_| Error::Tree("a child checkpoint size does not fit"))?;
+                if !rfc9162::verify_consistency(
+                    old_size,
+                    &rfc9162::hex(&last.root),
+                    new_size,
+                    &rfc9162::hex(&checkpoint.root),
+                    proof,
+                ) {
+                    return Err(Error::Tree(
+                        "a child checkpoint does not extend the one logged",
+                    ));
+                }
             }
         }
         let change = Change {
@@ -425,12 +497,7 @@ impl<S: TileStore> Sidecar<S> {
         let mut synced = Synced::default();
         let mut lines = Vec::new();
         let store_blobs = |this: &Self, hex: &str, bytes: &[u8]| -> Result<(), Error> {
-            let store = this.log.writer().store();
-            let at = blob_path(hex);
-            if !store.exists(&at)? {
-                store.put(&at, bytes)?;
-            }
-            Ok(())
+            this.store_blob(hex, bytes)
         };
         let mut seen = std::collections::BTreeSet::new();
         let this = &*self;

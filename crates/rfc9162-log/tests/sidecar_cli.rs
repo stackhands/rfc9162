@@ -539,9 +539,8 @@ fn verify_prints_nothing_when_a_check_fails() {
 }
 
 /// The tile sidecars and their manifest are not in the tree a checkpoint
-/// signs. A manifest row edited so a sealed bundle is passed over must not
-/// make verify or prove answer with an older entry for the path: both find
-/// the entry through the runs the log records, which the checkpoint covers.
+/// signs. A manifest row whose bounds are not the sidecar's key range is
+/// refused, so verify and prove do not answer with any entry, older or not.
 #[test]
 fn verify_and_prove_find_the_latest_entry_whatever_the_tile_manifest_says() {
     let (_dir, project, key, trusted) = snapshotted(12, "example.org/etc");
@@ -599,14 +598,23 @@ fn verify_and_prove_find_the_latest_entry_whatever_the_tile_manifest_says() {
         manifest.write(&store).unwrap();
     }
 
-    let after = verify(p);
+    let after = cli(&[
+        "verify",
+        "--dir",
+        p,
+        "--trusted",
+        trusted.as_str(),
+        "--path",
+        "a-target",
+    ]);
+    assert_ne!(after.status.code(), Some(0), "{after:?}");
     assert!(
-        after.contains("verified inclusion a-target index 303 op put"),
-        "{after}"
+        !String::from_utf8_lossy(&after.stdout).contains("verified inclusion"),
+        "{}",
+        String::from_utf8_lossy(&after.stdout)
     );
-    let proof: serde_json::Value =
-        serde_json::from_str(&ok(&cli(&["prove", "--dir", p, "--path", "a-target"]))).unwrap();
-    assert_eq!(proof["index"], 303);
+    let prove = cli(&["prove", "--dir", p, "--path", "a-target"]);
+    assert_ne!(prove.status.code(), Some(0), "{prove:?}");
 }
 
 /// One key signs two logs. The checkpoint of `example.org/other`, with its

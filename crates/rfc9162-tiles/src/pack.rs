@@ -38,13 +38,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::store::TileStore;
 
 static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The first bytes of a pack file as this version writes it (format v2,
 /// whose first record may be an index).
@@ -93,8 +94,11 @@ const INDEX_PER_PATH: usize = 2 + 8 + 8 + 4 + 4 + 1;
 
 /// Bytes the index record of a compacted pack takes for `paths` live paths
 /// whose names total `names` bytes.
-fn index_len(paths: usize, names: usize) -> u64 {
-    (HEAD_LEN + INDEX_FIXED + DIGEST_LEN + paths * INDEX_PER_PATH + names) as u64
+fn index_len(paths: usize, names: u64) -> u64 {
+    (paths as u64)
+        .saturating_mul(INDEX_PER_PATH as u64)
+        .saturating_add(names)
+        .saturating_add((HEAD_LEN + INDEX_FIXED + DIGEST_LEN) as u64)
 }
 
 /// Where a path's bytes sit in the pack.
@@ -119,8 +123,10 @@ struct Inner {
     /// Bytes the live records occupy, body and framing, plus the magic and
     /// the index a compaction writes: the pack's length after a compaction.
     live_bytes: u64,
-    #[cfg(unix)]
-    inode: u64,
+    /// Compaction renamed the pack and this handle could not open it.
+    dead: bool,
+    /// Parent directory fsync is still owed after a compaction rename.
+    dir_sync: bool,
 }
 
 /// A [`TileStore`] over one append-only file.
@@ -131,17 +137,23 @@ pub struct PackStore {
     /// this long for it; `None` for an exclusive writer or a reader.
     shared: Option<Duration>,
     inner: Mutex<Inner>,
+    /// Exclusive lock fd. Drop unlinks it only while it is still `<pack>.lock`.
+    lock_file: Option<File>,
 }
 
 /// How long a shared writer waits for `<pack>.lock` before giving up.
 pub const SHARED_LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// `<pack>.lock` held for one change; removed when dropped.
-struct ChangeLock(PathBuf);
+/// `<pack>.lock` held for one change. Drop unlinks it only if this fd is still that path.
+struct ChangeLock {
+    path: PathBuf,
+    file: File,
+}
 
 impl Drop for ChangeLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        release_lock(&self.file, &self.path);
+        let _ = sync_parent(&self.path);
     }
 }
 
@@ -167,20 +179,22 @@ impl PackStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        take_lock(&lock_path(&path))?;
-        let store = match Self::open_with(path.clone(), true) {
+        let lock_file = take_lock(&lock_path(&path))?;
+        let mut store = match Self::open_with(path.clone(), true) {
             Ok(store) => store,
             Err(e) => {
-                let _ = fs::remove_file(lock_path(&path));
+                release_lock(&lock_file, &lock_path(&path));
                 return Err(e);
             }
         };
+        store.lock_file = Some(lock_file);
         // A writer owns the tail: whatever a crash left past the last good
         // record is dropped before anything is appended after it.
         {
             let inner = store.lock_inner()?;
             let valid = inner.valid_len;
-            if inner.file.metadata()?.len() != valid {
+            let len = inner.file.metadata()?.len();
+            if len > valid {
                 inner.file.set_len(valid)?;
                 inner.file.sync_all()?;
             }
@@ -274,8 +288,10 @@ impl PackStore {
                 .iter()
                 .map(|(path, slot)| (path.clone(), *slot))
                 .collect();
-            let names: usize = current.iter().map(|(p, _)| p.len()).sum();
-            let first = PACK_MAGIC.len() as u64 + index_len(current.len(), names);
+            let names = current
+                .iter()
+                .fold(0u64, |n, (p, _)| n.saturating_add(p.len() as u64));
+            let first = (PACK_MAGIC.len() as u64).saturating_add(index_len(current.len(), names));
             let mut offset = first;
             let mut live = BTreeMap::new();
             let mut records = Vec::with_capacity(current.len());
@@ -297,7 +313,12 @@ impl PackStore {
                 records.push(record);
             }
             let index = encode_index(offset, &live)?;
-            debug_assert_eq!(PACK_MAGIC.len() as u64 + index.len() as u64, first);
+            if (PACK_MAGIC.len() as u64) + (index.len() as u64) != first {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pack index does not fit in the reserved prefix",
+                ));
+            }
             out.write_all(&index)?;
             for record in &records {
                 out.write_all(record)?;
@@ -305,7 +326,6 @@ impl PackStore {
             out.sync_all()?;
             drop(out);
             fs::rename(&temp, &self.path)?;
-            sync_parent(&self.path)?;
             Ok((offset, live))
         })();
         let (offset, live) = match res {
@@ -315,20 +335,25 @@ impl PackStore {
                 return Err(e);
             }
         };
-        let live_bytes = offset;
-        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        #[cfg(unix)]
-        let inode = {
-            use std::os::unix::fs::MetadataExt;
-            file.metadata()?.ino()
+        let file = match reopen_write(&self.path, &mut inner.file) {
+            Ok(file) => file,
+            Err(e) => {
+                inner.dead = true;
+                return Err(e);
+            }
         };
+        let live_bytes = offset;
+        // The directory entry now names the new inode. A directory fsync
+        // failure does not undo that, and must not report the compaction as
+        // failed: the caller would keep writing a handle that is current.
+        let dir_sync = sync_parent(&self.path).is_err();
         *inner = Inner {
             file,
             valid_len: offset,
             live,
             live_bytes,
-            #[cfg(unix)]
-            inode,
+            dead: false,
+            dir_sync,
         };
         Ok(Compacted {
             before,
@@ -338,9 +363,16 @@ impl PackStore {
     }
 
     fn lock_inner(&self) -> io::Result<MutexGuard<'_, Inner>> {
-        self.inner
+        let guard = self
+            .inner
             .lock()
-            .map_err(|_| io::Error::other("pack store mutex poisoned"))
+            .map_err(|_| io::Error::other("pack store mutex poisoned"))?;
+        if guard.dead {
+            return Err(io::Error::other(
+                "pack was replaced but the new file could not be opened",
+            ));
+        }
+        Ok(guard)
     }
 
     fn open_with(path: PathBuf, writer: bool) -> io::Result<Self> {
@@ -350,6 +382,7 @@ impl PackStore {
             writer,
             shared: None,
             inner: Mutex::new(inner),
+            lock_file: None,
         })
     }
 
@@ -364,16 +397,24 @@ impl PackStore {
         }
     }
 
+    fn retry_dir(&self, inner: &mut Inner) {
+        if inner.dir_sync && sync_parent(&self.path).is_ok() {
+            inner.dir_sync = false;
+        }
+    }
+
     /// For a shared writer, takes the lock, reads what other writers appended
     /// and drops a torn tail a crashed writer left; the change follows while
     /// the returned lock is held. Nothing for an exclusive writer.
     fn begin(&self, inner: &mut Inner) -> io::Result<Option<ChangeLock>> {
+        self.retry_dir(inner);
         let Some(wait) = self.shared else {
             return Ok(None);
         };
         let lock = acquire(&lock_path(&self.path), wait)?;
         self.refresh(inner)?;
-        if inner.file.metadata()?.len() != inner.valid_len {
+        let len = inner.file.metadata()?.len();
+        if len > inner.valid_len {
             inner.file.set_len(inner.valid_len)?;
             inner.file.sync_all()?;
         }
@@ -383,18 +424,12 @@ impl PackStore {
     /// Reads records a writer appended since, or reopens the pack when a
     /// compaction replaced the file. An exclusive writer's view is its own.
     fn refresh(&self, inner: &mut Inner) -> io::Result<()> {
+        self.retry_dir(inner);
         if self.writer && self.shared.is_none() {
             return Ok(());
         }
         let meta = fs::metadata(&self.path)?;
-        #[cfg(unix)]
-        let replaced = {
-            use std::os::unix::fs::MetadataExt;
-            meta.ino() != inner.inode
-        };
-        #[cfg(not(unix))]
-        let replaced = meta.len() < inner.valid_len;
-        if replaced {
+        if file_replaced(&meta, &inner.file)? {
             *inner = load(&self.path, self.writer)?;
             return Ok(());
         }
@@ -406,9 +441,12 @@ impl PackStore {
 
     fn append(&self, inner: &mut Inner, kind: u8, path: &str, body: &[u8]) -> io::Result<Slot> {
         self.need_writer()?;
+        // `MAX_BODY_LEN` is this bound: what fits the four-byte raw length.
+        let raw = u32::try_from(body.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "body over 4 GiB"))?;
         let (codec, stored) = if kind == KIND_PUT && body.len() >= COMPRESS_FROM {
             let packed = miniz_oxide::deflate::compress_to_vec(body, DEFLATE_LEVEL);
-            if packed.len() * 10 < body.len() * 9 {
+            if (packed.len() as u128) * 10 < (body.len() as u128) * 9 {
                 (CODEC_DEFLATE, packed)
             } else {
                 (CODEC_RAW, body.to_vec())
@@ -416,9 +454,8 @@ impl PackStore {
         } else {
             (CODEC_RAW, body.to_vec())
         };
-        // `MAX_BODY_LEN` is this bound: what fits the four-byte raw length.
-        let raw = u32::try_from(body.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "body over 4 GiB"))?;
+        let stored_len = u32::try_from(stored.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stored body over 4 GiB"))?;
         let record = encode_stored(kind, codec, path, &stored, raw)?;
         let at = inner.valid_len;
         inner.file.seek(SeekFrom::Start(at))?;
@@ -428,10 +465,30 @@ impl PackStore {
         Ok(Slot {
             start: at,
             offset: at + (HEAD_LEN + path.len()) as u64,
-            stored: stored.len() as u32,
+            stored: stored_len,
             raw,
             codec,
         })
+    }
+}
+
+fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
+    let fd = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(path_meta.ino() != fd.ino() || path_meta.dev() != fd.dev())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(path_meta.file_index() != fd.file_index()
+            || path_meta.volume_serial_number() != fd.volume_serial_number())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path_meta, fd);
+        Ok(true)
     }
 }
 
@@ -442,18 +499,13 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         .write(writer)
         .create(writer)
         .open(path)?;
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt;
-        file.metadata()?.ino()
-    };
     let mut inner = Inner {
         file,
         valid_len: 0,
         live: BTreeMap::new(),
         live_bytes: PACK_MAGIC.len() as u64 + index_len(0, 0),
-        #[cfg(unix)]
-        inode,
+        dead: false,
+        dir_sync: false,
     };
     let len = inner.file.metadata()?.len();
     if len == 0 {
@@ -488,13 +540,19 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         }
         scan(&mut inner)?;
     }
+    // `sync_all` on the pack fd does not persist its directory entry.
+    if writer {
+        sync_parent(path)?;
+    }
     Ok(inner)
 }
 
 impl Drop for PackStore {
     fn drop(&mut self) {
-        if self.writer && self.shared.is_none() {
-            let _ = fs::remove_file(lock_path(&self.path));
+        if let Some(file) = self.lock_file.as_ref() {
+            let path = lock_path(&self.path);
+            release_lock(file, &path);
+            let _ = sync_parent(&path);
         }
     }
 }
@@ -598,15 +656,21 @@ fn create_compact_temp(pack_path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 fn under(path: &str, prefix: &str) -> bool {
-    prefix.is_empty()
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|r| r.starts_with('/'))
+    if prefix.is_empty() {
+        return true;
+    }
+    let prefix = prefix
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(prefix);
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn check_path(path: &str) -> io::Result<()> {
     if path.is_empty()
         || path.len() > u16::MAX as usize
+        || path.contains('\0')
         || path.starts_with('/')
         || path
             .split('/')
@@ -633,7 +697,12 @@ fn acquire(lock: &Path, wait: Duration) -> io::Result<ChangeLock> {
     let mut pause = Duration::from_millis(1);
     loop {
         match take_lock(lock) {
-            Ok(()) => return Ok(ChangeLock(lock.to_path_buf())),
+            Ok(file) => {
+                return Ok(ChangeLock {
+                    path: lock.to_path_buf(),
+                    file,
+                });
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < wait => {
                 std::thread::sleep(pause.min(wait.saturating_sub(start.elapsed())));
                 pause = (pause * 2).min(Duration::from_millis(50));
@@ -643,11 +712,32 @@ fn acquire(lock: &Path, wait: Duration) -> io::Result<ChangeLock> {
     }
 }
 
-fn take_lock(lock: &Path) -> io::Result<()> {
-    match OpenOptions::new().write(true).create_new(true).open(lock) {
+fn take_lock(lock: &Path) -> io::Result<File> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(lock)
+    {
         Ok(mut file) => {
-            let _ = writeln!(file, "{}", std::process::id());
-            Ok(())
+            let token = format!(
+                "{} {} {}\n",
+                std::process::id(),
+                LOCK_SEQ.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            if let Err(e) = file.write_all(token.as_bytes()) {
+                let _ = fs::remove_file(lock);
+                return Err(e);
+            }
+            if let Err(e) = file.sync_all().and_then(|()| sync_parent(lock)) {
+                let _ = fs::remove_file(lock);
+                return Err(e);
+            }
+            Ok(file)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -658,12 +748,50 @@ fn take_lock(lock: &Path) -> io::Result<()> {
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            File::open(parent)?.sync_all()?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(parent)?.sync_all()
+}
+
+fn release_lock(file: &File, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(mine) = file.metadata() else { return };
+        let Ok(cur) = fs::metadata(path) else { return };
+        if mine.ino() == cur.ino() && mine.dev() == cur.dev() {
+            let _ = fs::remove_file(path);
         }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let Ok(mut mine) = file.try_clone() else {
+            return;
+        };
+        let mut token = String::new();
+        if mine.seek(SeekFrom::Start(0)).is_err() || mine.read_to_string(&mut token).is_err() {
+            return;
+        }
+        if fs::read_to_string(path).ok().as_ref() == Some(&token) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn reopen_write(path: &Path, stale: &mut File) -> io::Result<File> {
+    let open = || OpenOptions::new().read(true).write(true).open(path);
+    match open() {
+        Ok(file) => Ok(file),
+        Err(first) => {
+            let Ok(placeholder) = File::open(path) else {
+                return Err(first);
+            };
+            drop(std::mem::replace(stale, placeholder));
+            open()
+        }
+    }
 }
 
 /// The framing of a record whose stored body is already encoded.
@@ -690,22 +818,45 @@ fn encode_stored(kind: u8, codec: u8, path: &str, stored: &[u8], raw: u32) -> io
 /// pack opened, so it is checked here.
 fn read_record(file: &mut File, slot: &Slot) -> io::Result<Vec<u8>> {
     let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "pack record fails its digest");
-    let body_at = usize::try_from(slot.offset - slot.start).map_err(|_| corrupt())?;
-    let mut record = vec![0u8; body_at + slot.stored as usize + DIGEST_LEN];
+    if slot.offset < slot.start {
+        return Err(corrupt());
+    }
+    let gap = slot.offset - slot.start;
+    let mut head = [0u8; HEAD_LEN];
     file.seek(SeekFrom::Start(slot.start))?;
-    file.read_exact(&mut record)?;
-    let (framed, digest) = record.split_at(record.len() - DIGEST_LEN);
-    let path_len = u16::from_be_bytes([framed[2], framed[3]]) as usize;
-    let stored_len = u32::from_be_bytes([framed[4], framed[5], framed[6], framed[7]]);
-    if Sha256::digest(framed).as_slice() != digest
-        || framed[0] != KIND_PUT
-        || framed[1] != slot.codec
-        || HEAD_LEN + path_len != body_at
+    file.read_exact(&mut head).map_err(|_| corrupt())?;
+    let path_len = u64::from(u16::from_be_bytes([head[2], head[3]]));
+    let stored_len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    // The head is 12 bytes. A writer places the body immediately after the
+    // path, and `path_len` is at most `u16::MAX`. Allocate nothing from the
+    // slot's gap until that holds.
+    if head[0] != KIND_PUT
+        || head[1] != slot.codec
+        || gap != HEAD_LEN as u64 + path_len
         || stored_len != slot.stored
     {
         return Err(corrupt());
     }
-    Ok(framed[body_at..].to_vec())
+    let span = gap + u64::from(stored_len) + DIGEST_LEN as u64;
+    if span_unallocated(file, span)? {
+        return Err(corrupt());
+    }
+    let path_len = usize::try_from(path_len).map_err(|_| corrupt())?;
+    let stored_len = usize::try_from(stored_len).map_err(|_| corrupt())?;
+    let mut path = vec![0u8; path_len];
+    file.read_exact(&mut path).map_err(|_| corrupt())?;
+    let mut stored = vec![0u8; stored_len];
+    file.read_exact(&mut stored).map_err(|_| corrupt())?;
+    let mut digest = [0u8; DIGEST_LEN];
+    file.read_exact(&mut digest).map_err(|_| corrupt())?;
+    let mut hasher = Sha256::new();
+    hasher.update(head);
+    hasher.update(&path);
+    hasher.update(&stored);
+    if hasher.finalize().as_slice() != digest {
+        return Err(corrupt());
+    }
+    Ok(stored)
 }
 
 fn unpack(slot: &Slot, stored: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -823,24 +974,20 @@ fn read_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
     if path_len != 0 || end > file_len {
         return Ok(());
     }
+    let framed_len = (HEAD_LEN as u64) + u64::from(stored_len_u32);
+    // Hash in fixed chunks. A hole is not read into a `Vec` just because
+    // the logical length reaches it.
+    if span_unallocated(&inner.file, framed_len)? || !hash_matches(&mut inner.file, at, framed_len)?
+    {
+        return Ok(());
+    }
     let Ok(stored_len) = usize::try_from(stored_len_u32) else {
         return Ok(());
     };
-    let Some(total_len) = HEAD_LEN
-        .checked_add(stored_len)
-        .and_then(|v| v.checked_add(DIGEST_LEN))
-    else {
-        return Ok(());
-    };
-    let mut record = head.to_vec();
-    record.resize(total_len, 0);
-    inner.file.read_exact(&mut record[HEAD_LEN..])?;
-    let (framed, digest) = record.split_at(HEAD_LEN + stored_len);
-    if Sha256::digest(framed).as_slice() != digest {
-        return Ok(());
-    }
-    let body = &framed[HEAD_LEN..];
-    let Some(table) = parse_index(body, end) else {
+    let mut body = vec![0u8; stored_len];
+    inner.file.seek(SeekFrom::Start(at + HEAD_LEN as u64))?;
+    inner.file.read_exact(&mut body)?;
+    let Some(table) = parse_index(&body, end) else {
         return Ok(());
     };
     let (covered, slots) = table;
@@ -860,9 +1007,9 @@ fn read_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
 }
 
 /// Steps over a first record that says it is an index but could not be
-/// used (a digest or a bound that did not hold), by the lengths its head
-/// declares, so the scan applies the records after it rather than stopping
-/// at it.
+/// used. The length in that head did not match its digest, so it is a
+/// boundary only when it lands on EOF or on a span whose own digest matches.
+/// Otherwise the file is left unchanged and this returns [`io::ErrorKind::InvalidData`].
 fn skip_unusable_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
     let at = inner.valid_len;
     let mut head = [0u8; HEAD_LEN];
@@ -872,11 +1019,44 @@ fn skip_unusable_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
     }
     let path_len = u16::from_be_bytes([head[2], head[3]]) as u64;
     let stored_len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as u64;
-    let end = at + HEAD_LEN as u64 + path_len + stored_len + DIGEST_LEN as u64;
-    if end <= file_len {
-        inner.valid_len = end;
+    let Some(end) = (HEAD_LEN as u64)
+        .checked_add(path_len)
+        .and_then(|v| v.checked_add(stored_len))
+        .and_then(|v| v.checked_add(DIGEST_LEN as u64))
+        .and_then(|n| at.checked_add(n))
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index length overflows",
+        ));
+    };
+    if end > file_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index length runs past the file",
+        ));
     }
-    Ok(())
+    let framed = end.saturating_sub(at).saturating_sub(DIGEST_LEN as u64);
+    if span_unallocated(&inner.file, framed)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index length is not backed by allocated blocks",
+        ));
+    }
+    if end == file_len {
+        inner.valid_len = end;
+        return Ok(());
+    }
+    match probe_record(&mut inner.file, end, file_len)? {
+        Probe::Good { .. } => {
+            inner.valid_len = end;
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index is corrupt and the next span is not a record",
+        )),
+    }
 }
 
 /// The covered length and the slots of an index body, or `None` when the
@@ -911,8 +1091,12 @@ fn parse_index(body: &[u8], first: u64) -> Option<(u64, Vec<(String, Slot)>)> {
             .checked_add(u64::from(slot.stored) + DIGEST_LEN as u64)?;
         // The offsets are bytes of the file: a sum that does not fit in a
         // u64 is a slot outside any pack, refused like one out of bounds.
-        let body_from = slot.start.checked_add(HEAD_LEN as u64)?;
-        if slot.start < first || slot.offset < body_from || stop > covered {
+        // A writer places the body immediately after the 12-byte head and the
+        // path (`path` fits in a `u16`). A wider gap is not allocatable.
+        if slot.start < first
+            || slot.offset.checked_sub(slot.start) != Some((HEAD_LEN + len) as u64)
+            || stop > covered
+        {
             return None;
         }
         slots.push((path, slot));
@@ -921,92 +1105,272 @@ fn parse_index(body: &[u8], first: u64) -> Option<(u64, Vec<(String, Slot)>)> {
 }
 
 /// Reads records from `valid_len` to the end of the file one at a time,
-/// applying each whose digest holds and stopping at the first that does
-/// not: a head declaring more bytes than the file has, a short read, a bad
-/// digest, a path that is not UTF-8, or a kind this version does not know.
+/// applying each whose digest holds.
+///
+/// A short head, or a head whose declared end runs past EOF, is a torn tail:
+/// `valid_len` stays at the last good record so the writer can truncate it.
+/// A full span whose digest does not match is corruption. The scan resyncs
+/// to a later span whose digest matches and does not cut at the mismatch.
+/// If that span cannot be found without ignoring an unsearched region, this
+/// returns [`io::ErrorKind::InvalidData`] and does not move `valid_len`.
 fn scan(inner: &mut Inner) -> io::Result<()> {
     let mut at = inner.valid_len;
     let end = inner.file.metadata()?.len();
-    inner.file.seek(SeekFrom::Start(at))?;
-    let mut reader = io::BufReader::new(inner.file.try_clone()?);
-    let mut head = [0u8; HEAD_LEN];
-    let mut record = Vec::new();
-    let mut digest = [0u8; DIGEST_LEN];
     loop {
-        if reader.read_exact(&mut head).is_err() {
+        if at >= end {
             break;
         }
-        let kind = head[0];
-        let codec = head[1];
-        let path_len_u64 = u64::from(u16::from_be_bytes([head[2], head[3]]));
-        let stored_len_u32 = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-        let raw = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-        // The lengths come from bytes a crash may have torn: the buffer is
-        // sized only for a record the file holds.
-        let Some(rec_end) = (HEAD_LEN as u64)
-            .checked_add(path_len_u64)
-            .and_then(|v| v.checked_add(u64::from(stored_len_u32)))
-            .and_then(|v| v.checked_add(DIGEST_LEN as u64))
-            .and_then(|n| at.checked_add(n))
-        else {
-            break;
-        };
-        if rec_end > end {
-            break;
-        }
-        let path_len = path_len_u64 as usize;
-        let Ok(stored_len) = usize::try_from(stored_len_u32) else {
-            break;
-        };
-        let Some(framed_len) = HEAD_LEN
-            .checked_add(path_len)
-            .and_then(|v| v.checked_add(stored_len))
-        else {
-            break;
-        };
-        record.clear();
-        record.extend_from_slice(&head);
-        record.resize(framed_len, 0);
-        if reader.read_exact(&mut record[HEAD_LEN..]).is_err()
-            || reader.read_exact(&mut digest).is_err()
-        {
-            break;
-        }
-        if Sha256::digest(&record).as_slice() != digest {
-            break;
-        }
-        let Ok(path) = std::str::from_utf8(&record[HEAD_LEN..HEAD_LEN + path_len]) else {
-            break;
-        };
-        let slot = Slot {
-            start: at,
-            offset: at + (HEAD_LEN + path_len) as u64,
-            stored: stored_len as u32,
-            raw,
-            codec,
-        };
-        match kind {
-            KIND_PUT => record_live(inner, path, slot),
-            KIND_DELETE => drop_live(inner, path),
-            KIND_RENAME => {
-                let Ok(to) = std::str::from_utf8(&record[HEAD_LEN + path_len..]) else {
-                    break;
-                };
-                let to = to.to_string();
-                if let Some(moved) = inner.live.remove(path) {
-                    inner.live_bytes -= live_cost(path, &moved);
-                    record_live(inner, &to, moved);
+        match probe_record(&mut inner.file, at, end)? {
+            Probe::Torn => break,
+            Probe::Good {
+                rec_end,
+                kind,
+                codec,
+                path,
+                stored,
+                raw,
+                rename_to,
+            } => {
+                if let Some(path) = path {
+                    let slot = Slot {
+                        start: at,
+                        offset: at + HEAD_LEN as u64 + path.len() as u64,
+                        stored,
+                        raw,
+                        codec,
+                    };
+                    match kind {
+                        KIND_PUT => record_live(inner, &path, slot),
+                        KIND_DELETE => drop_live(inner, &path),
+                        KIND_RENAME => {
+                            if let Some(to) = rename_to {
+                                if let Some(moved) = inner.live.remove(&path) {
+                                    inner.live_bytes -= live_cost(&path, &moved);
+                                    record_live(inner, &to, moved);
+                                }
+                            }
+                        }
+                        KIND_INDEX => {}
+                        _ => {}
+                    }
                 }
+                at = rec_end;
             }
-            // An index carries no change of its own; when it was not usable
-            // the records it describes follow it and are applied here.
-            KIND_INDEX => {}
-            _ => break,
+            Probe::Mismatch { rec_end } => match resync(&mut inner.file, at, Some(rec_end), end)? {
+                Resync::Found(next) if next > at => at = next,
+                Resync::NoneInFile => break,
+                Resync::Found(_) | Resync::Incomplete => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pack record fails its digest; suffix left untouched",
+                    ));
+                }
+            },
+            Probe::Hostile { rec_end } => match resync(&mut inner.file, at, rec_end, end)? {
+                Resync::Found(next) if next > at => at = next,
+                Resync::NoneInFile => break,
+                Resync::Found(_) | Resync::Incomplete => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pack record length is not backed by allocated blocks",
+                    ));
+                }
+            },
         }
-        at += (HEAD_LEN + path_len + stored_len + DIGEST_LEN) as u64;
     }
     inner.valid_len = at;
     Ok(())
+}
+
+const HASH_CHUNK: usize = 8 * 1024;
+/// Byte-scan budget used when a declared length is not trusted. The common
+/// case (length intact, payload damaged) is the probe of the claimed next
+/// offset and does not use this window.
+const RESYNC_WINDOW: u64 = 64 * 1024;
+
+enum Probe {
+    /// The file ends before this header's declared span.
+    Torn,
+    /// The declared span was fully present and its digest did not match.
+    Mismatch { rec_end: u64 },
+    /// The span overflows, or it is a hole far larger than the blocks the
+    /// file has allocated. `rec_end` is set when the declared end is known.
+    Hostile { rec_end: Option<u64> },
+    Good {
+        rec_end: u64,
+        kind: u8,
+        codec: u8,
+        path: Option<String>,
+        stored: u32,
+        raw: u32,
+        rename_to: Option<String>,
+    },
+}
+
+enum Resync {
+    Found(u64),
+    /// The suffix through EOF was searched and holds no digest-valid record.
+    NoneInFile,
+    /// Unsearched bytes remain. The caller must not truncate.
+    Incomplete,
+}
+
+/// `true` when `span` is far larger than the blocks the file has allocated.
+/// Logical size alone is not enough: a sparse hole reads back as zeros and
+/// would otherwise be allocated in full before its digest is checked.
+fn span_unallocated(file: &File, span: u64) -> io::Result<bool> {
+    const MIN_SUSPECT: u64 = 1024 * 1024;
+    if span < MIN_SUSPECT {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let allocated = meta.blocks().saturating_mul(512);
+        if allocated == 0 {
+            return Ok(true);
+        }
+        // Factor of 4 leaves room for modest filesystem compression. A
+        // punched multi-megabyte hole is still far below the claim.
+        Ok(span > allocated.saturating_mul(4).saturating_add(MIN_SUSPECT))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+/// SHA-256 of the `framed_len` bytes at `at`, compared with the 32 bytes
+/// that follow them. The body is never buffered.
+fn hash_matches(file: &mut File, at: u64, framed_len: u64) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(at))?;
+    let mut hasher = Sha256::new();
+    let mut left = framed_len;
+    let mut buf = [0u8; HASH_CHUNK];
+    while left > 0 {
+        let n = std::cmp::min(left, buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hasher.update(&buf[..n]);
+        left -= n as u64;
+    }
+    let mut digest = [0u8; DIGEST_LEN];
+    file.read_exact(&mut digest)?;
+    Ok(hasher.finalize().as_slice() == digest)
+}
+
+fn probe_record(file: &mut File, at: u64, end: u64) -> io::Result<Probe> {
+    if end.saturating_sub(at) < HEAD_LEN as u64 {
+        return Ok(Probe::Torn);
+    }
+    let mut head = [0u8; HEAD_LEN];
+    file.seek(SeekFrom::Start(at))?;
+    match file.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Probe::Torn),
+        Err(e) => return Err(e),
+    }
+    let kind = head[0];
+    let codec = head[1];
+    let path_len_u = u16::from_be_bytes([head[2], head[3]]);
+    let stored_u = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    let raw = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+    let path_len = u64::from(path_len_u);
+    let stored_len = u64::from(stored_u);
+    let Some(framed) = (HEAD_LEN as u64)
+        .checked_add(path_len)
+        .and_then(|v| v.checked_add(stored_len))
+    else {
+        return Ok(Probe::Hostile { rec_end: None });
+    };
+    let Some(rec_end) = at
+        .checked_add(framed)
+        .and_then(|v| v.checked_add(DIGEST_LEN as u64))
+    else {
+        return Ok(Probe::Hostile { rec_end: None });
+    };
+    if rec_end > end {
+        return Ok(Probe::Torn);
+    }
+    if span_unallocated(file, framed)? {
+        return Ok(Probe::Hostile {
+            rec_end: Some(rec_end),
+        });
+    }
+    if !hash_matches(file, at, framed)? {
+        return Ok(Probe::Mismatch { rec_end });
+    }
+    let mut path_buf = vec![0u8; path_len as usize];
+    file.seek(SeekFrom::Start(at + HEAD_LEN as u64))?;
+    file.read_exact(&mut path_buf)?;
+    let path = String::from_utf8(path_buf).ok();
+    let rename_to = if kind == KIND_RENAME && stored_len <= u64::from(u16::MAX) {
+        let mut raw_to = vec![0u8; stored_len as usize];
+        file.seek(SeekFrom::Start(at + HEAD_LEN as u64 + path_len))?;
+        file.read_exact(&mut raw_to)?;
+        String::from_utf8(raw_to).ok()
+    } else {
+        None
+    };
+    Ok(Probe::Good {
+        rec_end,
+        kind,
+        codec,
+        path,
+        stored: stored_u,
+        raw,
+        rename_to,
+    })
+}
+
+fn resync(file: &mut File, at: u64, claimed_end: Option<u64>, file_end: u64) -> io::Result<Resync> {
+    if let Some(claimed) = claimed_end {
+        if claimed > at && claimed < file_end {
+            if let Probe::Good { .. } = probe_record(file, claimed, file_end)? {
+                return Ok(Resync::Found(claimed));
+            }
+        }
+    }
+    let window_end = file_end.min(at.saturating_add(1).saturating_add(RESYNC_WINDOW));
+    let mut pos = at.saturating_add(1);
+    let mut skipped_large = false;
+    while pos < window_end && pos < file_end {
+        if file_end.saturating_sub(pos) < HEAD_LEN as u64 {
+            break;
+        }
+        let mut head = [0u8; HEAD_LEN];
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut head)?;
+        let kind = head[0];
+        if !matches!(kind, KIND_PUT | KIND_DELETE | KIND_RENAME | KIND_INDEX) {
+            pos += 1;
+            continue;
+        }
+        let codec = head[1];
+        if codec != CODEC_RAW && codec != CODEC_DEFLATE {
+            pos += 1;
+            continue;
+        }
+        let stored = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        if u64::from(stored) > RESYNC_WINDOW {
+            // Hashing a large candidate at every offset is itself a cost
+            // that grows with the file. Missing one means the suffix is not
+            // proven empty.
+            skipped_large = true;
+            pos += 1;
+            continue;
+        }
+        if let Probe::Good { .. } = probe_record(file, pos, file_end)? {
+            return Ok(Resync::Found(pos));
+        }
+        pos += 1;
+    }
+    if window_end >= file_end && !skipped_large {
+        Ok(Resync::NoneInFile)
+    } else {
+        Ok(Resync::Incomplete)
+    }
 }
 
 #[cfg(test)]
@@ -1093,8 +1457,8 @@ mod tests {
             valid_len: PACK_MAGIC.len() as u64,
             live: BTreeMap::new(),
             live_bytes: 0,
-            #[cfg(unix)]
-            inode: 0,
+            dead: false,
+            dir_sync: false,
         };
         let len = file.seek(SeekFrom::End(0)).unwrap();
         read_index(&mut inner, len).unwrap();
@@ -1195,7 +1559,7 @@ mod tests {
             "p".to_string(),
             Slot {
                 start: 40,
-                offset: 64,
+                offset: 40 + (HEAD_LEN as u64) + 1,
                 stored: 1,
                 raw: 1,
                 codec: CODEC_RAW,

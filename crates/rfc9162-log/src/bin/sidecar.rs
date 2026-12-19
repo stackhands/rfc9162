@@ -10,7 +10,7 @@
 //! rfc9162-sidecar tree    --dir DIR [SIZE]
 //! rfc9162-sidecar diff    --dir DIR FROM TO
 //! rfc9162-sidecar blob    --dir DIR HEX [--out FILE]
-//! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--meta K=V]...
+//! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--proof FILE] [--meta K=V]...
 //! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH] [--since NOTE_FILE]
 //! rfc9162-sidecar prove   --dir DIR --path PATH [--index N]
 //! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
@@ -73,6 +73,7 @@ enum Command {
         path: String,
         note: PathBuf,
         trusted: Vec<Verifier>,
+        proof: Option<PathBuf>,
     },
     Verify {
         trusted: Vec<Verifier>,
@@ -219,6 +220,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 path,
                 note,
                 trusted,
+                proof,
             }
         }
         "verify" => {
@@ -299,6 +301,31 @@ fn decode_change(bytes: &[u8]) -> Option<Change> {
     serde_json::from_slice(bytes).ok()
 }
 
+const MAX_WALK: u64 = 1_000_000;
+
+/// Consistency hashes for `include`, one lower-case hex line each.
+fn read_consistency_proof(path: &Path) -> Result<Vec<[u8; 32]>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("include: read {}: {e}", path.display()))?;
+    if text.len() > 1 << 20 {
+        return Err(format!("include: {} exceeds 1 MiB", path.display()));
+    }
+    let mut proof = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if proof.len() == 64 {
+            return Err("include: a consistency proof has at most 64 hashes".to_string());
+        }
+        proof.push(
+            rfc9162::from_hex(line)
+                .ok_or_else(|| format!("include: proof hash {line:?} is not 32 bytes"))?,
+        );
+    }
+    Ok(proof)
+}
+
 fn read_diff(store: &PackStore, from: u64, to: Option<u64>) -> Result<Vec<(u64, Change)>, String> {
     let Some(state) = TreeState::read(store).map_err(|e| format!("read tree state: {e}"))? else {
         return Ok(Vec::new());
@@ -307,19 +334,24 @@ fn read_diff(store: &PackStore, from: u64, to: Option<u64>) -> Result<Vec<(u64, 
     if from >= end {
         return Ok(Vec::new());
     }
+    if end - from > MAX_WALK {
+        return Err(format!("range {from}..{end} exceeds {MAX_WALK}"));
+    }
     let keys = sidecar_keys();
     let reader = Reader::at(store, state.size, state.root, tiles_keys(&keys))
         .map_err(|e| format!("open reader: {e}"))?;
     let mut out = Vec::new();
     for index in from..end {
-        if let Some(bytes) = reader
+        let bytes = reader
             .get(index)
             .map_err(|e| format!("read entry {index}: {e}"))?
-        {
-            if let Some(change) = decode_change(&bytes) {
-                out.push((index, change));
-            }
+            .ok_or_else(|| format!("missing entry {index}"))?;
+        if bytes.starts_with(MANIFEST_MAGIC) {
+            continue;
         }
+        let change = serde_json::from_slice(&bytes)
+            .map_err(|_| format!("entry {index} is not a sidecar change"))?;
+        out.push((index, change));
     }
     Ok(out)
 }
@@ -522,6 +554,7 @@ fn run(args: &Args) -> Result<(), String> {
             path,
             note: note_path,
             trusted,
+            proof,
         } => {
             let mut text = String::new();
             std::fs::File::open(note_path)
@@ -535,8 +568,12 @@ fn run(args: &Args) -> Result<(), String> {
             let child =
                 Checkpoint::parse(&note.text).map_err(|e| format!("include: checkpoint: {e}"))?;
             signed_for_origin(&signed, &child.origin).map_err(|e| format!("include: {e}"))?;
+            let proof_hashes = match proof {
+                Some(file) => read_consistency_proof(file)?,
+                None => Vec::new(),
+            };
             let index = sidecar
-                .include_checkpoint(path, &note, trusted, args.meta.clone())
+                .include_checkpoint(path, &note, trusted, &proof_hashes, args.meta.clone())
                 .map_err(|e| format!("include: {e}"))?;
             writeln!(out, "included {path} at {index}").map_err(|e| format!("stdout: {e}"))?;
         }

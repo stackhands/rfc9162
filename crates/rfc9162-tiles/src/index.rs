@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bloom::{Bloom, BITS_PER_KEY};
 use crate::error::{Error, Result};
-use crate::layout::MANIFEST;
+use crate::layout::{index_path, MANIFEST};
 use crate::store::TileStore;
 
 /// Derives the lookup keys of an entry from its bytes. The identity hash is
@@ -134,19 +134,15 @@ impl Sidecar {
             *bytes.get(1).ok_or_else(|| corrupt("cut"))?,
             *bytes.get(2).ok_or_else(|| corrupt("cut"))?,
         ]));
-        let filter_len = usize::try_from(u32::from_be_bytes(
-            bytes
-                .get(3..7)
-                .ok_or_else(|| corrupt("cut"))?
-                .try_into()
-                .expect("four bytes"),
-        ))
-        .map_err(|_| corrupt("filter length overflows"))?;
+        let mut len_buf = [0u8; 4];
+        len_buf.copy_from_slice(bytes.get(3..7).ok_or_else(|| corrupt("cut"))?);
+        let filter_len = usize::try_from(u32::from_be_bytes(len_buf))
+            .map_err(|_| corrupt("filter length overflows"))?;
         let filter_end = 7usize
             .checked_add(filter_len)
             .ok_or_else(|| corrupt("cut"))?;
-        let filter = Bloom::from_bytes(bytes.get(7..filter_end).ok_or_else(|| corrupt("cut"))?)
-            .map_err(|e| corrupt(&e.to_string()))?;
+        let filter_bytes = bytes.get(7..filter_end).ok_or_else(|| corrupt("cut"))?;
+        let filter = Bloom::from_bytes(filter_bytes).map_err(|e| corrupt(&e.to_string()))?;
         let mut at = filter_end;
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
@@ -169,6 +165,11 @@ impl Sidecar {
         }
         if pairs.windows(2).any(|w| w[0] >= w[1]) {
             return Err(corrupt("pairs are not sorted"));
+        }
+        let distinct: BTreeSet<&[u8]> = pairs.iter().map(|(k, _)| k.as_slice()).collect();
+        let distinct: Vec<&[u8]> = distinct.into_iter().collect();
+        if Bloom::build(&distinct, BITS_PER_KEY).to_bytes().as_slice() != filter_bytes {
+            return Err(corrupt("filter does not match the pairs"));
         }
         Ok(Self { pairs, filter })
     }
@@ -230,9 +231,51 @@ impl Manifest {
                         reason: "rows are not the bundles in order".to_string(),
                     });
                 }
+                manifest.check_sidecars(store)?;
                 Ok(manifest)
             }
         }
+    }
+
+    /// Checks each row against `tile/index/<index>`: the sidecar hash, the
+    /// pair count, and `min`/`max` from [`Sidecar::key_range`].
+    fn check_sidecars(&self, store: &impl TileStore) -> Result<()> {
+        for row in &self.bundles {
+            let path = index_path(row.index);
+            let bytes = match store.get(&path)? {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(Error::Corrupt {
+                        path: path.clone(),
+                        reason: "manifest row has no sidecar".to_string(),
+                    });
+                }
+            };
+            if row.sidecar != rfc9162::hex(&Sha256::digest(&bytes)) {
+                return Err(Error::Corrupt {
+                    path: path.clone(),
+                    reason: "sidecar hash does not match the manifest row".to_string(),
+                });
+            }
+            let sidecar = Sidecar::from_bytes(&path, &bytes)?;
+            if row.keys != sidecar.pairs.len() {
+                return Err(Error::Corrupt {
+                    path,
+                    reason: "manifest pair count does not match the sidecar".to_string(),
+                });
+            }
+            let (min, max) = sidecar
+                .key_range()
+                .map(|(min, max)| (rfc9162::hex(min), rfc9162::hex(max)))
+                .unwrap_or_default();
+            if row.min != min || row.max != max {
+                return Err(Error::Corrupt {
+                    path: MANIFEST.to_string(),
+                    reason: format!("bundle {} bounds are not the sidecar key range", row.index),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Writes the manifest, whole or not at all.
