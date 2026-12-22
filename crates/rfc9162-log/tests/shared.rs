@@ -744,3 +744,73 @@ fn seals_leave_the_published_trees_of_a_split_store_alone() {
         assert_eq!(checked(&stores[1]), inputs.map(<[u8]>::to_vec));
     }
 }
+
+/// 800 000 bytes, twelve times what an entry holds.
+fn long_record() -> Vec<u8> {
+    (0..200_000u32).flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+fn a_record_too_long_for_an_entry_is_a_blob_that_an_entry_names() {
+    everywhere(|place| {
+        let long = long_record();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = (place.store(dir.path()), place.store(dir.path()));
+        assert!(matches!(a.append(&long), Err(Error::Tiles(_))));
+        let hash = a.put_blob(&long).unwrap();
+        let naming = format!("blob={}", hex(&hash)).into_bytes();
+        a.append(&naming).unwrap();
+        // Another writer reads the bytes, which the tree commits to by hash.
+        assert_eq!(b.put_blob(&long).unwrap(), hash);
+        assert_eq!(b.blob(&hash).unwrap(), Some(long));
+        assert_eq!(appended(checked(&a)), [naming]);
+        assert_eq!(place.logs(dir.path())[0].list("blob").unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_blob_is_written_once_and_read_as_its_hash_or_not_at_all() {
+    let long = long_record();
+    let hash = identity(&long);
+    let written = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&written);
+    let memory: AnyStore = Arc::new(MemoryStore::new());
+    let counted: AnyStore = Arc::new(Through {
+        store: memory.clone(),
+        change: Box::new(move |path| {
+            if path.starts_with("blob/") {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }),
+    });
+    let store = open(&[counted], SHORT).unwrap();
+    assert_eq!(store.blob(&hash).unwrap(), None);
+    for _ in 0..3 {
+        assert_eq!(store.put_blob(&long).unwrap(), hash);
+    }
+    assert_eq!(written.load(Ordering::SeqCst), 1);
+
+    // Bytes that are not those of the hash are refused, and replaced by the
+    // next writer that has the right ones.
+    for wrong in [&long[..100], b"", &[&long[..], b"more"].concat()] {
+        memory.put(&format!("blob/{}", hex(&hash)), wrong).unwrap();
+        assert!(matches!(
+            store.blob(&hash),
+            Err(Error::Tampered { what: "blob" })
+        ));
+        assert_eq!(store.put_blob(&long).unwrap(), hash);
+        assert_eq!(store.blob(&hash).unwrap().as_ref(), Some(&long));
+    }
+
+    // A store that says it wrote a blob and did not is found out.
+    let loses: AnyStore = Arc::new(Through {
+        store: Arc::new(MemoryStore::new()),
+        change: Box::new(|path| !path.starts_with("blob/")),
+    });
+    let store = open(&[loses], SHORT).unwrap();
+    assert!(matches!(
+        store.put_blob(&long),
+        Err(Error::Tampered { what: "blob" })
+    ));
+}

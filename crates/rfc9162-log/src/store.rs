@@ -45,6 +45,10 @@
 //! [`Index`] answers lookups at tree sizes and roots a caller trusts, without
 //! the locks, which is how a verifier that holds signed checkpoints reads the
 //! log.
+//!
+//! An entry is at most 65535 bytes. Longer bytes go in the data store under
+//! `blob/<hex>`, named by their SHA-256 ([`Store::put_blob`]), and an entry
+//! that carries the hash binds them to the tree.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut, RangeInclusive};
@@ -74,6 +78,11 @@ pub const BLOCK_PAIRS: usize = 64;
 pub const RUN_MAGIC_V1: &[u8] = b"rfc9162-log/run/v1\n";
 const LIVE: &str = "runs/live";
 const BITS_PER_KEY: usize = 10;
+
+/// Where the store keeps the blob whose SHA-256 is `hash`.
+fn blob_path(hash: &[u8; 32]) -> String {
+    format!("blob/{}", rfc9162::hex(hash))
+}
 
 /// Derives the lookup keys of an entry; shared between the writer's sidecars
 /// and the runs. The identity hash is always a key and need not be returned.
@@ -1284,6 +1293,36 @@ impl<S: TileStore> Store<S> {
                 Arc::clone(&self.keys),
                 Arc::clone(&self.cache),
             ),
+        }
+    }
+
+    /// Stores `bytes` in the data store under their SHA-256, unless they are
+    /// there already, and returns it. This is where bytes too long for an
+    /// entry go: once the blob is stored, append an entry that carries the
+    /// hash. An entry never names a blob the store lacks when they are
+    /// written in that order. A torn or substituted blob is replaced, and
+    /// success means the store read back bytes of that hash.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<[u8; 32], Error> {
+        let hash = identity(bytes);
+        let store = self.data.store();
+        let at = blob_path(&hash);
+        let intact = |found: Option<Vec<u8>>| found.is_some_and(|found| identity(&found) == hash);
+        if !intact(store.get(&at)?) {
+            store.put(&at, bytes)?;
+            if !intact(store.get(&at)?) {
+                return Err(Error::Tampered { what: "blob" });
+            }
+        }
+        Ok(hash)
+    }
+
+    /// The bytes of the blob whose SHA-256 is `hash`, checked against it, or
+    /// nothing when the store lacks it.
+    pub fn blob(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        match self.data.store().get(&blob_path(hash))? {
+            Some(bytes) if identity(&bytes) == *hash => Ok(Some(bytes)),
+            Some(_) => Err(Error::Tampered { what: "blob" }),
+            None => Ok(None),
         }
     }
 
