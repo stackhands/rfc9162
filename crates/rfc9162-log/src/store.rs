@@ -721,6 +721,27 @@ impl Run {
     }
 }
 
+/// The `(key, index)` pairs of the data entries in `range`: the identity hash
+/// of each and the keys the caller derives. A manifest has none.
+fn key_pairs<S: TileStore>(
+    data: &Reader<S>,
+    keys: &Keys,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<(Vec<u8>, u64)>, Error> {
+    let mut pairs = Vec::new();
+    for entry in data.entries(range) {
+        let (index, entry) = entry?;
+        if entry.starts_with(MANIFEST_MAGIC) {
+            continue;
+        }
+        pairs.push((identity(&entry).to_vec(), index));
+        for key in keys(&entry) {
+            pairs.push((key, index));
+        }
+    }
+    Ok(pairs)
+}
+
 /// Whether the runs cover `0..=last` without a gap or an overlap.
 fn contiguous(runs: &[RunManifest]) -> bool {
     let mut next = 0u64;
@@ -755,10 +776,8 @@ fn replay_live<S: TileStore>(
     shared: bool,
 ) -> Result<Vec<RunManifest>, Error> {
     let mut runs: Vec<RunManifest> = Vec::new();
-    for index in 0..size {
-        let Some(entry) = manifests.get(index)? else {
-            return Err(Error::Tree("entry missing below the tree size"));
-        };
+    for entry in manifests.entries(0..size) {
+        let (index, entry) = entry?;
         if !entry.starts_with(MANIFEST_MAGIC) {
             continue;
         }
@@ -1002,20 +1021,7 @@ impl<S: TileStore> Index<S> {
     /// The `(key, index)` pairs of the data entries after the last sealed one.
     fn tail_pairs(&self) -> Result<Vec<(Vec<u8>, u64)>, Error> {
         let from = self.last_sealed().map_or(0, |last| last + 1);
-        let mut pairs = Vec::new();
-        for index in from..self.data.size() {
-            let Some(entry) = self.data.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
-            if entry.starts_with(MANIFEST_MAGIC) {
-                continue;
-            }
-            pairs.push((identity(&entry).to_vec(), index));
-            for key in (self.keys)(&entry) {
-                pairs.push((key, index));
-            }
-        }
-        Ok(pairs)
+        key_pairs(&self.data, &self.keys, from..self.data.size())
     }
 
     fn require_coverage(&self) -> Result<(), Error> {
@@ -1398,10 +1404,8 @@ impl<S: TileStore> Store<S> {
         let reader = Reader::at(writer.store(), size, root, tiles_keys(&self.keys))?;
         let mut same = None;
         let mut other = false;
-        for index in 0..size {
-            let Some(entry) = reader.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
+        for entry in reader.entries(0..size) {
+            let (index, entry) = entry?;
             if !entry.starts_with(MANIFEST_MAGIC) {
                 continue;
             }
@@ -1427,19 +1431,10 @@ impl<S: TileStore> Store<S> {
             self.data.root(),
             tiles_keys(&self.keys),
         )?;
-        let mut pairs = Vec::new();
-        for index in *entries.start()..=*entries.end() {
-            let Some(entry) = data.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
-            if entry.starts_with(MANIFEST_MAGIC) {
-                continue;
-            }
-            pairs.push((identity(&entry).to_vec(), index));
-            for key in (self.keys)(&entry) {
-                pairs.push((key, index));
-            }
+        if *entries.end() >= data.size() {
+            return Err(Error::Tree("entry missing below the tree size"));
         }
+        let mut pairs = key_pairs(&data, &self.keys, *entries.start()..entries.end() + 1)?;
         pairs.sort();
         pairs.dedup();
         Run::encode_blocks(entries, &pairs)

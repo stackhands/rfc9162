@@ -202,6 +202,39 @@ fn torn_tails_of_one_second_are_kept_apart() {
 }
 
 #[test]
+fn a_walk_over_the_entries_is_a_get_of_each() {
+    let store = MemoryStore::new();
+    let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+    writer.append_batch(entries(0..600)).unwrap();
+    let reader = Reader::open(store.clone(), no_keys()).unwrap();
+    let ends = [
+        (0, 600),
+        (0, 0),
+        (255, 257),
+        (300, 513),
+        (599, 700),
+        (600, 601),
+        (5, 2),
+    ];
+    for range in ends.map(|(from, to)| from..to) {
+        let walked: Vec<(u64, Vec<u8>)> =
+            reader.entries(range.clone()).map(Result::unwrap).collect();
+        let got: Vec<(u64, Vec<u8>)> = range
+            .clone()
+            .filter_map(|i| Some((i, reader.get(i).unwrap()?)))
+            .collect();
+        assert_eq!(walked, got, "{range:?}");
+    }
+    // A bundle that does not check ends the walk with its error.
+    store.put("tile/entries/001", b"junk").unwrap();
+    let reader = Reader::open(store, no_keys()).unwrap();
+    let mut walk = reader.entries(250..600);
+    assert_eq!(walk.by_ref().take(6).filter(Result::is_ok).count(), 6);
+    assert!(matches!(walk.next(), Some(Err(Error::Corrupt { .. }))));
+    assert!(walk.next().is_none());
+}
+
+#[test]
 fn tiles_without_a_tree_state_are_all_torn() {
     let store = MemoryStore::new();
     let mut writer = Writer::open(store.clone(), no_keys()).unwrap();

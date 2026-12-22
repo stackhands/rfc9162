@@ -758,6 +758,33 @@ impl<S: TileStore> Reader<S> {
         Ok(Some(entries[usize::from(offset)].clone()))
     }
 
+    /// The entries with their indices in `range`, as far as the log goes, in
+    /// order: what [`get`](Self::get) gives for each, with every bundle read
+    /// and checked once for all of its entries.
+    pub fn entries(&self, range: Range<u64>) -> impl Iterator<Item = Result<(u64, Vec<u8>)>> + '_ {
+        let end = range.end.min(self.size());
+        let mut next = range.start;
+        let mut bundle = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            if next >= end {
+                return None;
+            }
+            if bundle.len() == 0 {
+                let (index, offset) = Layout::bundle_of(next);
+                match self.bundle(index) {
+                    Ok(mut entries) => bundle = entries.split_off(usize::from(offset)).into_iter(),
+                    Err(e) => {
+                        next = end;
+                        return Some(Err(e));
+                    }
+                }
+            }
+            let entry = bundle.next()?;
+            next += 1;
+            Some(Ok((next - 1, entry)))
+        })
+    }
+
     /// The inclusion proof for entry `index`, from checked tiles; the bytes
     /// `rfc9162::inclusion_proof` gives over the flat leaf slice.
     pub fn inclusion(&self, index: u64) -> Result<Option<Vec<Hash>>> {
