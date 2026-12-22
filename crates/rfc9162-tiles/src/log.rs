@@ -568,11 +568,24 @@ fn quarantine(store: &impl TileStore, size: u64) -> Result<(Vec<String>, Option<
     if torn.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let dir = format!(".state/torn-{}", utc_stamp());
+    let dir = torn_dir(store)?;
     for path in &torn {
         store.rename(path, &format!("{dir}/{path}"))?;
     }
     Ok((torn, Some(dir)))
+}
+
+/// `.state/torn-<utc>`, with a number after it when tails were already moved
+/// there within the same second.
+fn torn_dir(store: &impl TileStore) -> Result<String> {
+    let base = format!(".state/torn-{}", utc_stamp());
+    let mut dir = base.clone();
+    let mut again = 0u32;
+    while !store.list(&dir)?.is_empty() {
+        again += 1;
+        dir = format!("{base}-{again}");
+    }
+    Ok(dir)
 }
 
 /// Now as `YYYYMMDDTHHMMSSZ`.

@@ -187,6 +187,21 @@ fn a_manifest_ahead_of_the_tree_state_is_cut_back() {
 }
 
 #[test]
+fn torn_tails_of_one_second_are_kept_apart() {
+    let store = MemoryStore::new();
+    let mut dirs = Vec::new();
+    for junk in [&b"first"[..], b"second", b"third"] {
+        store.put("tile/entries/000.p/1", junk).unwrap();
+        let writer = Writer::open(store.clone(), no_keys()).unwrap();
+        let dir = writer.quarantined().1.unwrap().to_string();
+        dirs.push((format!("{dir}/tile/entries/000.p/1"), junk.to_vec()));
+    }
+    for (path, junk) in dirs {
+        assert_eq!(store.get(&path).unwrap(), Some(junk), "{path}");
+    }
+}
+
+#[test]
 fn tiles_without_a_tree_state_are_all_torn() {
     let store = MemoryStore::new();
     let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
