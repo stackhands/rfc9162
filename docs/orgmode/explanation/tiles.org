@@ -18,6 +18,7 @@ checkpoint                signed note
 .state/treeState          size and root, written last
 .state/treeState.lock     writer lock
 .state/publish.lock       held while a checkpoint is published
+.state/turn               locked in the kernel while a shared writer has its turn
 .state/torn-<utc>/        files found past treeState on open
 #+end_src
 
@@ -31,8 +32,27 @@ A tree of 70,000 entries yields 273 full level-0 tiles, a partial of width 112, 
 
 Every write uses a temporary file, =fsync=, and atomic rename in strict order: entry bundles, hash tiles, sealed-bundle sidecars, manifest, and finally =.state/treeState=.
 Any reader observing =treeState= sees consistent tiles.
+The narrower partials of the tail go after that, and a reader of an older tree takes its hashes and entries from the front of the wider ones.
 On open, a writer quarantines files left past =treeState= into =.state/torn-<utc>/= and reports them through =Writer::quarantined=.
-=Writer= holds =.state/treeState.lock= (storing its PID) until drop; crashed locks can be cleared by the caller or via =PackStore::break_lock=.
+A writer from =Writer::open= holds =.state/treeState.lock= (storing its PID) until drop.
+When it crashes the lock stays until the caller deletes it; =PackStore::break_lock= removes the lock of a pack.
+
+** Several writers of one log
+
+Writers from =Writer::open_shared= hold the log for one change at a time, so several of them append to the same log, from one process or from many.
+Each append is a turn: the writer waits for the log, reads what the others appended since its last turn, appends, and gives the log back.
+=hold= and =release= put several changes into one turn, for an append and the checkpoint that signs it.
+
+A turn rests on a lock that the kernel drops when the process ends (=flock= on =.state/turn= in a directory, on =<pack>.turn= beside a pack).
+A child that is forked during a turn and never calls =exec= shares that lock, so it keeps the log from the others if its parent is killed, until it ends too.
+When a writer dies in the middle of an append, the next one finds its =.state/treeState.lock=, sees that the turn it belongs to is over, quarantines what the tree state does not cover, and goes on.
+The batch that was cut short is in the log as a whole or not at all, because =treeState= is written last.
+A waiting writer keeps its place in line with a second lock, so one that appends without a pause does not shut the others out.
+
+Shared writers and one from =Writer::open= exclude each other through =.state/treeState.lock=.
+A lock that no turn under the running kernel left is respected like that of a live writer: one from =Writer::open=, one from another machine, one from before a restart.
+The append then returns =Error::Locked= once its wait is over, until someone who knows that the writer is gone deletes the lock.
+Where the system has no such kernel lock, as on Windows, =open_shared= returns an =Unsupported= I/O error.
 
 ** Keys and single-file packs
 

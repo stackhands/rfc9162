@@ -24,6 +24,7 @@
 #+end_export
 
 Drop the writer before opening another writer on the same store; holding =.state/treeState.lock= causes a second =Writer::open= to return =Error::Locked=.
+The next section has several writers at a time.
 
 Look up entries by key and inspect the generated tile paths:
 
@@ -48,10 +49,43 @@ Output:
    :language: text
 #+end_export
 
+** Append from several writers
+
+=Writer::open_shared= opens a writer that waits for the log at each append, for at most the time it is given, and leaves it free in between.
+The writers may be threads or processes; one that is killed in the middle of an append holds nobody up.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_shared.rs
+   :language: rust
+   :start-after: // ANCHOR: shared
+   :end-before: // ANCHOR_END: shared
+   :dedent:
+#+end_export
+
+=hold= keeps the log for several changes in a row, here for an append and the checkpoint that signs it:
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_shared.rs
+   :language: rust
+   :start-after: // ANCHOR: hold
+   :end-before: // ANCHOR_END: hold
+   :dedent:
+#+end_export
+
+Output:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_shared.txt
+   :language: text
+#+end_export
+
+[[file:../explanation/tiles.org][Tiles, bundles, and packs]] says what a turn at the log rests on and which locks are left to you.
+
 ** Keep the log in one pack file
 
 =PackStore::open= creates one append-only file locked by =<pack>.lock=.
-=compact= rewrites the file to one record per live path; =open_shared= acquires the lock per write so multiple processes can append safely; =PackStore::open_read= opens read-only without taking the lock.
+=compact= rewrites the file to one record per live path; =PackStore::open_read= opens read-only without taking the lock.
+=open_shared= takes the lock for each change, so that several processes can have the pack open; with =Writer::open_shared= all of them append to the log in it.
 
 #+begin_export rst
 .. literalinclude:: ../../examples/src/bin/howto_pack.rs

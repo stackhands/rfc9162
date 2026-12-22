@@ -1,5 +1,7 @@
 //! One pack file for the same tile log, then a compaction of that file.
 
+use std::time::Duration;
+
 use rfc9162_tiles::index::no_keys;
 use rfc9162_tiles::{PackStore, Reader, Writer};
 
@@ -32,7 +34,8 @@ fn main() {
     );
     let shared_path = dir.path().join("shared.pack");
     let shared = PackStore::open_shared(&shared_path).expect("shared");
-    let mut writer = Writer::open(&shared, no_keys()).expect("writer");
+    let wait = Duration::from_secs(10);
+    let mut writer = Writer::open_shared(&shared, no_keys(), wait).expect("writer");
     let index = writer.append(b"shared").expect("append");
     println!("shared append {index}");
     // ANCHOR_END: compact

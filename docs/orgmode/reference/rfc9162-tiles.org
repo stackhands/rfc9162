@@ -14,7 +14,8 @@ Full rustdoc: [[file:../api/rfc9162_tiles/index.html][rfc9162-tiles crate docs]]
 | [[file:../api/rfc9162_tiles/store/struct.PosixStore.html][PosixStore]] | Directory store; atomic writes via temp file, =fsync=, rename |
 | [[file:../api/rfc9162_tiles/store/struct.MemoryStore.html][MemoryStore]] | In-process store; clones share the underlying map |
 | [[file:../api/rfc9162_tiles/pack/struct.PackStore.html][PackStore]] | Single append-only file (=open=, =open_shared=, =open_read=, =compact=, =break_lock=) |
-| [[file:../api/rfc9162_tiles/log/struct.Writer.html][Writer]] | Locked writer appending entries and publishing checkpoints |
+| [[file:../api/rfc9162_tiles/turn/trait.SharedStore.html][SharedStore]] | A store that several writers change in turns; the three above are |
+| [[file:../api/rfc9162_tiles/log/struct.Writer.html][Writer]] | Appends entries and publishes checkpoints, as the only writer (=open=) or one of several (=open_shared=, =hold=, =release=) |
 | [[file:../api/rfc9162_tiles/log/struct.Reader.html][Reader]] | Reads entries, proofs, and keys at a fixed tree size |
 | [[file:../api/rfc9162_tiles/log/struct.TreeState.html][TreeState]] | Size and root stored at =.state/treeState= |
 | [[file:../api/rfc9162_tiles/layout/struct.Layout.html][Layout]] | Tile widths for a tree size |

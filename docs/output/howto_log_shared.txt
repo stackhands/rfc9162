@@ -1,0 +1,3 @@
+one sealed 0..=1, the other's entry too
+the other finds 0 through the run
+entry 3 stands for 100000 bytes
