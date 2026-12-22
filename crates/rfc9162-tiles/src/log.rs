@@ -22,7 +22,7 @@ use crate::layout::{
     MAX_ENTRY_LEN, PUBLISH_LOCK, TILE_WIDTH, TREE_STATE, TREE_STATE_LOCK,
 };
 use crate::store::TileStore;
-use crate::tree::{encode_tile, Frontier, Hash, TileHashReader};
+use crate::tree::{encode_tile, read_widened, Frontier, Hash, TileHashReader};
 
 /// What `.state/treeState` holds: the size and the root the tiles are
 /// complete to. Two lines, the decimal size and the lower-case hex root.
@@ -458,36 +458,25 @@ fn repair_index(store: &impl TileStore, keys: &KeyFn, frontier: &Frontier) -> Re
     Ok(manifest)
 }
 
-/// The entries of bundle `index` at `width`. A partial bundle a writer has
-/// since widened is read from the widest partial or the full bundle, whose
-/// first `width` entries it was, since a writer keeps only the widest
-/// partial of a tail bundle.
+/// The entries of bundle `index` at `width`, for a partial bundle that a
+/// writer has since widened from the front of the wider one.
 fn read_bundle(store: &impl TileStore, index: u64, width: u16) -> Result<Vec<Vec<u8>>> {
     let path = entries_path(index, width);
     if let Some(bytes) = store.get(&path)? {
         return decode_bundle(&path, &bytes);
     }
-    if u64::from(width) < TILE_WIDTH {
+    let reason = if u64::from(width) < TILE_WIDTH {
         let full = entries_path(index, TILE_WIDTH as u16);
-        let mut covering = vec![full.clone()];
-        covering.extend(store.list(&format!("{full}.p"))?);
-        for candidate in covering {
-            if let Some(bytes) = store.get(&candidate)? {
-                let mut entries = decode_bundle(&candidate, &bytes)?;
-                if entries.len() >= usize::from(width) {
-                    entries.truncate(usize::from(width));
-                    return Ok(entries);
-                }
-            }
+        if let Some(entries) = read_widened(store, &full, width, decode_bundle)? {
+            return Ok(entries);
         }
-        return Err(Error::Corrupt {
-            path,
-            reason: "missing, and no wider bundle covers it".to_string(),
-        });
-    }
+        "missing, and no wider bundle covers it"
+    } else {
+        "missing"
+    };
     Err(Error::Corrupt {
         path,
-        reason: "missing".to_string(),
+        reason: reason.to_string(),
     })
 }
 

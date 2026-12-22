@@ -1,6 +1,9 @@
 //! A log written through the writer reads back entry for entry, survives a
 //! reopen, refuses a second writer, and quarantines a torn tail on open.
 
+use std::cell::RefCell;
+use std::io;
+
 use ed25519_dalek::SigningKey;
 use rfc9162::leaf_hash;
 use rfc9162_tiles::index::{identity, no_keys, Manifest};
@@ -313,4 +316,92 @@ fn a_reader_at_an_older_checkpoint_reads_through_the_widest_partial() {
         &proof,
         &rfc9162::hex(&reader.root())
     ));
+}
+
+/// A store whose log grows by one entry each time somebody lists files, before
+/// the files that were found are read.
+struct Growing {
+    store: MemoryStore,
+    writer: RefCell<Writer<MemoryStore>>,
+}
+
+impl TileStore for Growing {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.store.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.store.put(path, bytes)
+    }
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.store.create_new(path, bytes)
+    }
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.store.delete(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.store.rename(from, to)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let found = self.store.list(prefix);
+        let mut writer = self.writer.borrow_mut();
+        let next = entry(writer.size());
+        writer.append(&next).unwrap();
+        found
+    }
+}
+
+/// A writer widens the tail between a reader's look for the widest partial and
+/// the read of it, again and again, and the reader still answers for its tree.
+#[test]
+fn a_reader_keeps_its_tree_while_a_writer_widens_the_tail() {
+    let store = MemoryStore::new();
+    let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+    writer.append_batch(entries(0..300)).unwrap();
+    let root = writer.root();
+    writer.append(&entry(300)).unwrap();
+    let growing = Growing {
+        store,
+        writer: RefCell::new(writer),
+    };
+
+    let reader = Reader::at(&growing, 300, root, no_keys()).unwrap();
+    let read: Vec<Vec<u8>> = reader.entries(0..300).map(|e| e.unwrap().1).collect();
+    assert_eq!(read, entries(0..300));
+    let proof = reader.inclusion(299).unwrap().unwrap();
+    assert!(rfc9162::verify_inclusion(
+        &leaf_hash(&entry(299)),
+        299,
+        300,
+        &proof,
+        &rfc9162::hex(&root)
+    ));
+    // It was not the first look that found the tail: the bundle is full now.
+    assert!(growing.writer.borrow().size() >= 512);
+}
+
+#[test]
+fn a_tail_that_is_nowhere_is_an_error_with_a_tree_state_and_without() {
+    for (path, reason) in [
+        ("tile/0/001.p/44", "missing, and no wider tile covers it"),
+        (
+            "tile/entries/001.p/44",
+            "missing, and no wider bundle covers it",
+        ),
+    ] {
+        let store = MemoryStore::new();
+        let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+        writer.append_batch(entries(0..300)).unwrap();
+        assert!(store.delete(path).unwrap());
+        for _ in 0..2 {
+            let reader = Reader::at(&store, 300, writer.root(), no_keys()).unwrap();
+            match reader.get(299) {
+                Err(Error::Corrupt {
+                    path: at,
+                    reason: why,
+                }) => assert_eq!((at.as_str(), why.as_str()), (path, reason)),
+                other => panic!("{other:?}"),
+            }
+            store.delete(TREE_STATE).unwrap();
+        }
+    }
 }
