@@ -201,8 +201,29 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The manifest the store holds; empty for a store without one.
+    /// The manifest the store holds, every row checked against its sidecar;
+    /// empty for a store without one.
     pub fn read(store: &impl TileStore) -> Result<Self> {
+        let manifest = Self::read_unchecked(store)?;
+        manifest.check_sidecars(store)?;
+        Ok(manifest)
+    }
+
+    /// The rows of the first `bundles` bundles, checked against their
+    /// sidecars, and whether the manifest has more of them. An append that
+    /// ended between the manifest and the tree state leaves such a row, and
+    /// its sidecar is quarantined with the rest of that append.
+    pub(crate) fn read_first(store: &impl TileStore, bundles: u64) -> Result<(Self, bool)> {
+        let mut manifest = Self::read_unchecked(store)?;
+        let more = manifest.bundles.len() as u64 > bundles;
+        if more {
+            manifest.bundles.truncate(bundles as usize);
+        }
+        manifest.check_sidecars(store)?;
+        Ok((manifest, more))
+    }
+
+    fn read_unchecked(store: &impl TileStore) -> Result<Self> {
         match store.get(MANIFEST)? {
             None => Ok(Self {
                 version: 1,
@@ -231,7 +252,6 @@ impl Manifest {
                         reason: "rows are not the bundles in order".to_string(),
                     });
                 }
-                manifest.check_sidecars(store)?;
                 Ok(manifest)
             }
         }

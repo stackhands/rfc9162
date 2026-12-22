@@ -429,16 +429,12 @@ struct Loaded {
 }
 
 /// The manifest with a row and a sidecar for every sealed bundle: rows past
-/// the sealed bundles are dropped, missing or differing sidecars rebuilt from
-/// the bundle, and the manifest rewritten when anything changed.
+/// the sealed bundles are dropped, those that are missing are built from the
+/// bundle along with its sidecar, and the manifest is rewritten when anything
+/// changed. A row that is there and does not match its sidecar is refused.
 fn repair_index(store: &impl TileStore, keys: &KeyFn, frontier: &Frontier) -> Result<Manifest> {
     let full = Layout::new(frontier.size()).full_bundles();
-    let mut manifest = Manifest::read(store)?;
-    let mut changed = false;
-    if manifest.bundles.len() as u64 > full {
-        manifest.bundles.truncate(full as usize);
-        changed = true;
-    }
+    let (mut manifest, mut changed) = Manifest::read_first(store, full)?;
     for index in manifest.bundles.len() as u64..full {
         let path = entries_path(index, TILE_WIDTH as u16);
         let bytes = store.get(&path)?.ok_or_else(|| Error::Corrupt {
@@ -627,9 +623,8 @@ impl<S: TileStore> Reader<S> {
     /// A reader that trusts `root` to be the root at `size`, which is how a
     /// verified checkpoint opens a log.
     pub fn at(store: S, size: u64, root: Hash, keys: KeyFn) -> Result<Self> {
-        let mut manifest = Manifest::read(&store)?;
         let full = Layout::new(size).full_bundles();
-        manifest.bundles.truncate(full as usize);
+        let (manifest, _) = Manifest::read_first(&store, full)?;
         Ok(Self {
             hashes: TileHashReader::new(store, size, root),
             keys,

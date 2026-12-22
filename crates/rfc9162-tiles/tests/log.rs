@@ -3,7 +3,7 @@
 
 use ed25519_dalek::SigningKey;
 use rfc9162::leaf_hash;
-use rfc9162_tiles::index::no_keys;
+use rfc9162_tiles::index::{identity, no_keys, Manifest};
 use rfc9162_tiles::layout::{TREE_STATE, TREE_STATE_LOCK};
 use rfc9162_tiles::{Error, MemoryStore, PosixStore, Reader, Signer, TileStore, Writer};
 
@@ -143,6 +143,47 @@ fn a_torn_tail_is_quarantined_not_adopted() {
     let reader = Reader::open(store.clone(), no_keys()).unwrap();
     assert_eq!(reader.get(300).unwrap(), Some(entry(300)));
     assert_eq!(reader.root(), rfc9162::root(&leaves(301)));
+}
+
+/// An append writes the tree state last and the manifest right before it. One
+/// that ends between the two leaves a manifest row for a bundle the log does
+/// not have.
+#[test]
+fn a_manifest_ahead_of_the_tree_state_is_cut_back() {
+    let store = MemoryStore::new();
+    let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+    writer.append_batch(entries(0..250)).unwrap();
+    let root = writer.root();
+    let before: Vec<(String, Vec<u8>)> = store
+        .list("")
+        .unwrap()
+        .into_iter()
+        .filter(|path| path != TREE_STATE_LOCK)
+        .map(|path| {
+            let bytes = store.get(&path).unwrap().unwrap();
+            (path, bytes)
+        })
+        .collect();
+    writer.append_batch(entries(250..260)).unwrap();
+    drop(writer);
+    for (path, bytes) in before {
+        store.put(&path, &bytes).unwrap();
+    }
+    assert_eq!(Manifest::read(&store).unwrap().bundles.len(), 1);
+
+    let reader = Reader::open(store.clone(), no_keys()).unwrap();
+    assert_eq!((reader.size(), reader.manifest().bundles.len()), (250, 0));
+    let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+    assert_eq!((writer.size(), writer.root()), (250, root));
+    let moved = writer.quarantined().0;
+    assert!(moved.contains(&"tile/index/000".to_string()), "{moved:?}");
+    assert!(Manifest::read(&store).unwrap().bundles.is_empty());
+
+    assert_eq!(writer.append_batch(entries(250..260)).unwrap(), 250..260);
+    drop(writer);
+    let reader = Reader::open(store, no_keys()).unwrap();
+    assert_eq!(reader.root(), rfc9162::root(&leaves(260)));
+    assert_eq!(reader.find(&identity(&entry(3))).unwrap(), [3]);
 }
 
 #[test]
