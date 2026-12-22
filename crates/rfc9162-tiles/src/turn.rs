@@ -1,0 +1,449 @@
+//! Turns at a store that several writers change: one holds it at a time, and
+//! its turn ends with its process, however that process ended.
+//!
+//! On a file system a turn is an advisory kernel lock (`flock`) on a file
+//! that stays. The kernel drops the lock with the last descriptor on it, so
+//! a killed process ends its turn like any other, and nothing has to be
+//! broken by hand. What such a process does leave is a lock it *created*
+//! during its turn, `.state/treeState.lock` for one. That lock holds
+//! [`StoreTurn::lock_text`], and [`StoreTurn::follows`] tells the next turn
+//! that the writer which put it there is gone.
+//!
+//! A process that forks has its descriptors twice until the child calls
+//! `exec`. A turn given up is therefore unlocked and not only closed. A
+//! child that never calls `exec` and outlives a killed parent still has the
+//! parent's turn, until it ends as well.
+//!
+//! The text names the locked file and the kernel that locks it. A file
+//! system can keep `flock` within one node, so a lock left under another
+//! kernel, or under a lock file that has since been replaced, says nothing
+//! about its writer; it is respected like the lock of a writer that is
+//! alive, and removing it takes someone who knows.
+//!
+//! Writers wait in two steps, the second behind a lock of its own (`.next`
+//! beside the turn's file). A writer that ends its turn and wants another at
+//! once has to get past the one that waits there, so it keeps nobody out.
+
+use std::any::Any;
+use std::fmt::Display;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::store::TileStore;
+
+/// A store several writers change, one turn at a time.
+pub trait SharedStore: TileStore {
+    /// Waits up to `wait` for the store and holds it until the returned turn
+    /// is dropped or its process ends. No other turn at the store, in this
+    /// process or another, begins before that.
+    ///
+    /// [`io::ErrorKind::WouldBlock`] when the turn does not come in time, and
+    /// [`io::ErrorKind::Unsupported`] where no lock ends with its process.
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn>;
+}
+
+impl<T: SharedStore + ?Sized> SharedStore for &T {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        (**self).turn(wait)
+    }
+}
+
+impl<T: SharedStore + ?Sized> SharedStore for Arc<T> {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        (**self).turn(wait)
+    }
+}
+
+/// A turn at a [`SharedStore`]. Dropping it ends the turn.
+pub struct StoreTurn {
+    order: String,
+    _held: Box<dyn Any + Send + Sync>,
+}
+
+impl StoreTurn {
+    /// The turn that lasts until `held` is dropped. `order` names what keeps
+    /// one turn from beginning before the last one ended, without whitespace:
+    /// two turns that name the same `order` never overlap.
+    pub fn new(order: impl Into<String>, held: impl Any + Send + Sync) -> Self {
+        Self {
+            order: order.into(),
+            _held: Box::new(held),
+        }
+    }
+
+    /// What a writer puts in a lock it creates during this turn.
+    #[must_use]
+    pub fn lock_text(&self) -> String {
+        lock_text(&self.order)
+    }
+
+    /// Whether `lock`, what a lock in the store holds now, was written in an
+    /// earlier turn. That turn is over, so nobody holds the lock.
+    #[must_use]
+    pub fn follows(&self, lock: &[u8]) -> bool {
+        follows(&self.order, lock)
+    }
+}
+
+/// The first word of a lock written during a turn. Locks other writers
+/// create begin with a process id.
+pub(crate) const TURN_WORD: &str = "turn";
+
+fn lock_text(order: &str) -> String {
+    format!("{TURN_WORD} {} {order}\n", std::process::id())
+}
+
+fn follows(order: &str, lock: &[u8]) -> bool {
+    let Some(line) = std::str::from_utf8(lock)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    let mut words = line.splitn(3, ' ');
+    words.next() == Some(TURN_WORD) && words.next().is_some() && words.next() == Some(order)
+}
+
+/// Attempts at a lock spread over a wait, with a growing pause between them.
+pub(crate) struct Attempts {
+    start: Instant,
+    wait: Duration,
+    pause: Duration,
+}
+
+const FIRST_PAUSE: Duration = Duration::from_millis(1);
+const LONGEST_PAUSE: Duration = Duration::from_millis(16);
+
+impl Attempts {
+    pub(crate) fn over(wait: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            wait,
+            pause: FIRST_PAUSE,
+        }
+    }
+
+    /// What `attempt` gets first within the wait, or `None` once it is over.
+    fn at<T>(
+        &mut self,
+        mut attempt: impl FnMut() -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        self.pause = FIRST_PAUSE;
+        loop {
+            if let Some(got) = attempt()? {
+                return Ok(Some(got));
+            }
+            if !self.pause() {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// What is left of the wait.
+    pub(crate) fn left(&self) -> Duration {
+        self.wait.saturating_sub(self.start.elapsed())
+    }
+
+    /// Pauses before the next attempt; `false` when the wait is over.
+    pub(crate) fn pause(&mut self) -> bool {
+        let left = self.left();
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.pause.min(left));
+        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+        true
+    }
+}
+
+/// Waits up to `wait` for what `turn` gives, at the place that `next` keeps
+/// for one waiter at a time.
+pub(crate) fn wait_for<N, T>(
+    what: impl Display,
+    wait: Duration,
+    next: impl FnMut() -> io::Result<Option<N>>,
+    turn: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let mut attempts = Attempts::over(wait);
+    let Some(_next) = attempts.at(next)? else {
+        return Err(busy(what));
+    };
+    attempts.at(turn)?.ok_or_else(|| busy(what))
+}
+
+/// The refusal of a lock that did not come free in time.
+pub(crate) fn busy(what: impl Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("{what} is held by another writer"),
+    )
+}
+
+/// `path` with `suffix` after its last component.
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A turn on a file: its kernel lock, held through this descriptor.
+pub(crate) struct FileTurn {
+    file: File,
+    order: String,
+    /// The process that took the turn. A fork has a copy of this value, and
+    /// dropping the copy must not end the turn.
+    #[cfg_attr(not(all(unix, not(target_os = "solaris"))), allow(dead_code))]
+    process: u32,
+}
+
+#[cfg(all(unix, not(target_os = "solaris")))]
+impl Drop for FileTurn {
+    fn drop(&mut self) {
+        if self.process == std::process::id() {
+            // An error leaves the lock to the descriptor, which closes next.
+            let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        }
+    }
+}
+
+impl FileTurn {
+    /// Waits up to `wait` for the turn on the file at `path`. The file, and
+    /// the one waiters lock, are created when absent and never removed.
+    pub(crate) fn take(path: &Path, wait: Duration) -> io::Result<Self> {
+        wait_for(
+            path.display(),
+            wait,
+            || Self::try_next(path),
+            || Self::try_take(path),
+        )
+    }
+
+    /// One attempt at the place next in line for the turn on `path`.
+    pub(crate) fn try_next(path: &Path) -> io::Result<Option<Self>> {
+        Self::try_take(&beside(path, ".next"))
+    }
+
+    /// One attempt: `None` while another descriptor holds the turn.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    pub(crate) fn try_take(path: &Path) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt;
+
+        use rustix::fs::{flock, FlockOperation};
+        use rustix::io::Errno;
+
+        loop {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(Errno::WOULDBLOCK) => return Ok(None),
+                Err(Errno::INTR) => continue,
+                Err(e)
+                    if [Errno::NOLCK, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
+                        .contains(&e) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("no kernel lock on {}: {e}", path.display()),
+                    ))
+                }
+                Err(e) => return Err(e.into()),
+            }
+            // Whoever comes next locks the file the path names. When that is
+            // no longer this one, this lock keeps nobody out.
+            let mine = file.metadata()?;
+            match std::fs::metadata(path) {
+                Ok(now) if now.ino() == mine.ino() && now.dev() == mine.dev() => {
+                    return Ok(Some(Self {
+                        order: format!("{}/{}", kernel(), mine.ino()),
+                        file,
+                        process: std::process::id(),
+                    }))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(not(all(unix, not(target_os = "solaris"))))]
+    pub(crate) fn try_take(path: &Path) -> io::Result<Option<Self>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no kernel lock on {} on this system", path.display()),
+        ))
+    }
+
+    /// The locked file.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn order(&self) -> &str {
+        &self.order
+    }
+
+    /// [`StoreTurn::lock_text`] of this turn.
+    pub(crate) fn lock_text(&self) -> String {
+        lock_text(&self.order)
+    }
+
+    /// [`StoreTurn::follows`] of this turn.
+    pub(crate) fn follows(&self, lock: &[u8]) -> bool {
+        follows(&self.order, lock)
+    }
+}
+
+impl From<FileTurn> for StoreTurn {
+    fn from(turn: FileTurn) -> Self {
+        Self::new(turn.order.clone(), turn)
+    }
+}
+
+/// Names the running kernel: the id Linux draws at every boot, and the
+/// host's name where there is none.
+#[cfg(all(unix, not(target_os = "solaris")))]
+fn kernel() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|id| id.trim().to_string())
+        .ok()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| {
+            rustix::system::uname()
+                .nodename()
+                .to_string_lossy()
+                .replace(char::is_whitespace, "-")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_text_follows_only_under_the_order_that_wrote_it() {
+        let turn = StoreTurn::new("kernel/7", ());
+        assert!(turn.follows(turn.lock_text().as_bytes()));
+        assert!(turn.follows(b"turn 1 kernel/7\n"));
+        for other in [
+            "turn 1 kernel/8\n",
+            "turn 1 other/7\n",
+            "turn 1 kernel/7",
+            "turn kernel/7\n",
+            // What a writer that holds the log from open to drop leaves, and
+            // what a pack writer of an earlier release leaves.
+            "4711\n",
+            "4711 1 1766361600000000000\n",
+            "",
+        ] {
+            assert!(!turn.follows(other.as_bytes()), "{other:?}");
+        }
+        assert!(!turn.follows(&[0xff, b'\n']));
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_on_a_file_excludes_the_next_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let first = FileTurn::try_take(&path).unwrap().unwrap();
+        assert!(FileTurn::try_take(&path).unwrap().is_none());
+        let late = FileTurn::take(&path, Duration::from_millis(20));
+        assert_eq!(
+            late.err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        let text = first.lock_text();
+        drop(first);
+        let second = FileTurn::take(&path, Duration::ZERO).unwrap();
+        assert!(second.follows(text.as_bytes()));
+        assert!(path.exists(), "the file stays");
+    }
+
+    /// `fork` duplicates the descriptors of every thread, and a duplicate
+    /// keeps a lock that is only closed.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_given_up_does_not_wait_for_a_child_that_has_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let turn = FileTurn::try_take(&path).unwrap().unwrap();
+        let in_the_child = turn.file().try_clone().unwrap();
+        drop(turn);
+        assert!(FileTurn::try_take(&path).unwrap().is_some());
+        drop(in_the_child);
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_forked_copy_of_a_turn_ends_nothing_when_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let turn = FileTurn::try_take(&path).unwrap().unwrap();
+        // The copy as the child sees it: the process that runs is not the one
+        // that took the turn.
+        let copy = FileTurn {
+            file: turn.file().try_clone().unwrap(),
+            order: turn.order().to_string(),
+            process: turn.process.wrapping_add(1),
+        };
+        drop(copy);
+        assert!(FileTurn::try_take(&path).unwrap().is_none());
+        drop(turn);
+        assert!(FileTurn::try_take(&path).unwrap().is_some());
+    }
+
+    /// A writer that wants the turn back the moment it gave it up. Without a
+    /// place in line, the one waiting only gets a turn when it happens to look
+    /// between two of these.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_writer_that_never_pauses_lets_the_waiting_one_in() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let turns = AtomicU64::new(0);
+        let held = FileTurn::try_take(&path).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let turn = FileTurn::take(&path, Duration::from_secs(60)).unwrap();
+                let seen = turns.load(Ordering::SeqCst);
+                drop(turn);
+                seen
+            });
+            // The other thread is next in line.
+            while FileTurn::try_next(&path).unwrap().is_some() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            while !waiting.is_finished() {
+                let turn = FileTurn::take(&path, Duration::from_secs(60)).unwrap();
+                turns.fetch_add(1, Ordering::SeqCst);
+                drop(turn);
+            }
+            assert_eq!(waiting.join().unwrap(), 0, "turns that went before it");
+        });
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_replaced_turn_file_orders_nothing_from_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let first = FileTurn::try_take(&path).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // The first holder is alive and its lock no longer keeps anyone out,
+        // so the lock it left must not read as left over.
+        let second = FileTurn::try_take(&path).unwrap().unwrap();
+        assert!(!second.follows(first.lock_text().as_bytes()));
+    }
+}

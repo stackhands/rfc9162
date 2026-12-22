@@ -12,8 +12,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::layout::TURN;
+use crate::turn::{wait_for, FileTurn, SharedStore, StoreTurn};
 
 /// Byte storage keyed by store path.
 pub trait TileStore {
@@ -280,11 +284,24 @@ impl TileStore for PosixStore {
     }
 }
 
+/// A turn is a kernel lock on [`TURN`] under the root.
+impl SharedStore for PosixStore {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        let path = self.resolve_file(TURN)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(FileTurn::take(&path, wait)?.into())
+    }
+}
+
 /// Files in memory. Clones share the same files, so a writer and a reader can
 /// hold one store.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryStore {
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    turn: Arc<AtomicBool>,
+    next: Arc<AtomicBool>,
 }
 
 impl MemoryStore {
@@ -370,6 +387,36 @@ impl TileStore for MemoryStore {
             .filter(|k| under(k, prefix))
             .cloned()
             .collect())
+    }
+}
+
+/// Turns are between the clones of one store, which live in one process.
+impl SharedStore for MemoryStore {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        let turn = wait_for(
+            "the store",
+            wait,
+            || Ok(Taken::try_take(&self.next)),
+            || Ok(Taken::try_take(&self.turn)),
+        )?;
+        Ok(StoreTurn::new("memory", turn))
+    }
+}
+
+/// The turn at a [`MemoryStore`] or the place next in line, given back on
+/// drop.
+struct Taken(Arc<AtomicBool>);
+
+impl Taken {
+    fn try_take(flag: &Arc<AtomicBool>) -> Option<Self> {
+        let taken = flag.swap(true, Ordering::Acquire);
+        (!taken).then(|| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

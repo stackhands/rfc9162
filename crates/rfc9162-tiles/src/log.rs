@@ -1,4 +1,4 @@
-//! The log on a store: one [`Writer`] appends entries, seals bundles, writes
+//! The log on a store: a [`Writer`] appends entries, seals bundles, writes
 //! tiles and then the tree state; any number of [`Reader`]s read entries and
 //! check them against the tree.
 //!
@@ -7,9 +7,19 @@
 //! whole or not at all. On open the writer moves anything the tree state does
 //! not cover to `.state/torn-<utc>` and never adopts it silently, and rebuilds
 //! a sidecar or manifest row a sealed bundle lacks.
+//!
+//! One writer changes the log at a time. A writer from [`Writer::open`] is
+//! the only one from open to drop. Writers from [`Writer::open_shared`], in
+//! one process or several, take turns ([`crate::turn`]): each append is one
+//! turn, or several are after [`Writer::hold`]. Both kinds put
+//! `.state/treeState.lock` in place while they change the log, so they
+//! exclude each other, and an append that a shared writer did not live to
+//! finish leaves that lock for the next turn, which repairs the log as open
+//! does.
 
+use std::io;
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -23,6 +33,7 @@ use crate::layout::{
 };
 use crate::store::TileStore;
 use crate::tree::{encode_tile, read_widened, Frontier, Hash, TileHashReader};
+use crate::turn::{Attempts, SharedStore, StoreTurn};
 
 /// What `.state/treeState` holds: the size and the root the tiles are
 /// complete to. Two lines, the decimal size and the lower-case hex root.
@@ -45,6 +56,15 @@ impl TreeState {
             reason: "not UTF-8".to_string(),
         })?;
         Self::parse(&text).map(Some)
+    }
+
+    /// The state of a log without entries, which a store without a state
+    /// holds.
+    fn empty() -> Self {
+        Self {
+            size: 0,
+            root: rfc9162::root(&[]),
+        }
     }
 
     /// The state in its two-line text, exactly as [`TreeState::to_text`]
@@ -101,7 +121,9 @@ impl TreeState {
     }
 }
 
-/// The one writer of a log. Holds `.state/treeState.lock` from open to drop.
+/// A writer of a log: the only one from [`open`](Self::open) to drop, or one
+/// of several that take turns ([`open_shared`](Self::open_shared)). Holds
+/// `.state/treeState.lock` while it changes the log.
 pub struct Writer<S: TileStore> {
     store: S,
     keys: KeyFn,
@@ -110,6 +132,18 @@ pub struct Writer<S: TileStore> {
     manifest: Manifest,
     quarantined: Vec<String>,
     torn_dir: Option<String>,
+    /// Nothing for a writer that holds the lock from open to drop.
+    shared: Option<Shared<S>>,
+}
+
+/// How a shared writer takes its turns, and the turn it is in.
+struct Shared<S> {
+    take: fn(&S, Duration) -> io::Result<StoreTurn>,
+    wait: Duration,
+    turn: Option<StoreTurn>,
+    /// Something the tree state does not cover may be in the store, so the
+    /// lock stays for the next turn to find.
+    torn: bool,
 }
 
 impl<S: TileStore> Writer<S> {
@@ -119,13 +153,14 @@ impl<S: TileStore> Writer<S> {
     /// its bytes ([`crate::index::no_keys`] for the identity hash alone); a
     /// reader has to use the same function. `Error::Locked` when another
     /// writer holds the lock; a lock left by a crashed writer has to be
-    /// removed by hand.
+    /// removed by hand, except that [`open_shared`](Self::open_shared) takes
+    /// over the one a crashed shared writer left.
     pub fn open(store: S, keys: KeyFn) -> Result<Self> {
         let body = format!("{}\n", std::process::id());
         if !store.create_new(TREE_STATE_LOCK, body.as_bytes())? {
             return Err(Error::Locked(TREE_STATE_LOCK.to_string()));
         }
-        match Self::load(&store, &keys) {
+        match Self::load(&store, &keys, &Manifest::default(), true) {
             Ok(loaded) => Ok(Self {
                 store,
                 keys,
@@ -134,6 +169,7 @@ impl<S: TileStore> Writer<S> {
                 manifest: loaded.manifest,
                 quarantined: loaded.quarantined,
                 torn_dir: loaded.torn_dir,
+                shared: None,
             }),
             Err(e) => {
                 let _ = store.delete(TREE_STATE_LOCK);
@@ -142,12 +178,140 @@ impl<S: TileStore> Writer<S> {
         }
     }
 
-    fn load(store: &S, keys: &KeyFn) -> Result<Loaded> {
-        let state = TreeState::read(store)?.unwrap_or(TreeState {
-            size: 0,
-            root: rfc9162::root(&[]),
-        });
-        let (quarantined, torn_dir) = quarantine(store, state.size)?;
+    /// Opens the log on `store` as one of several writers, in this process
+    /// or in others, each with the same `keys`. Between its turns the writer
+    /// holds nothing: [`append_batch`](Self::append_batch) waits up to `wait`
+    /// for the log, catches up with what the others appended, appends and
+    /// gives the log back, so the indices it returns are the entries' places
+    /// among everybody's. `Error::Locked` when the turn does not come in
+    /// time, as while a writer from [`open`](Self::open) is there.
+    ///
+    /// A writer that dies during an append keeps nobody waiting. The kernel
+    /// ends its turn, and the next writer moves aside what the tree state
+    /// does not cover, as open does, and goes on from the last append that
+    /// was whole.
+    pub fn open_shared(store: S, keys: KeyFn, wait: Duration) -> Result<Self>
+    where
+        S: SharedStore,
+    {
+        let mut writer = Self {
+            store,
+            keys,
+            frontier: Frontier::empty(),
+            partial: Vec::new(),
+            manifest: Manifest::default(),
+            quarantined: Vec::new(),
+            torn_dir: None,
+            shared: Some(Shared {
+                take: S::turn,
+                wait,
+                turn: None,
+                torn: false,
+            }),
+        };
+        writer.hold_after(true)?;
+        writer.release();
+        Ok(writer)
+    }
+
+    /// Takes the log for several changes in a row, up to
+    /// [`release`](Self::release) or drop, after catching up with the other
+    /// writers. [`size`](Self::size), [`root`](Self::root) and the rest are
+    /// those of the log while it is held, and those this writer last saw
+    /// otherwise. Nothing to do for a writer that holds the log already, as
+    /// one from [`open`](Self::open) always does.
+    pub fn hold(&mut self) -> Result<()> {
+        self.hold_after(false)
+    }
+
+    /// [`hold`](Self::hold), looking for a torn tail when `sweep` says so as
+    /// well as when an earlier turn left its lock.
+    fn hold_after(&mut self, sweep: bool) -> Result<()> {
+        let Some(shared) = &mut self.shared else {
+            return Ok(());
+        };
+        if shared.turn.is_some() {
+            return Ok(());
+        }
+        let (turn, left) = take_turn(&self.store, shared.take, shared.wait)?;
+        shared.turn = Some(turn);
+        shared.torn = left;
+        let caught_up = self.catch_up(sweep || left);
+        if caught_up.is_err() {
+            self.release();
+        } else if let Some(shared) = &mut self.shared {
+            shared.torn = false;
+        }
+        caught_up
+    }
+
+    /// Whether this writer holds the log: always for one from
+    /// [`open`](Self::open), after [`hold`](Self::hold) for a shared one.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.shared.as_ref().is_none_or(|s| s.turn.is_some())
+    }
+
+    /// Gives the log to the next writer. Nothing to do for a writer that
+    /// does not hold it, or that holds it from open to drop.
+    pub fn release(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let Some(turn) = shared.turn.take() else {
+            return;
+        };
+        if !shared.torn {
+            // A lock that stays costs the next turn a sweep and nothing
+            // else, so a failure here does not undo what this turn appended.
+            let _ = self.store.delete(TREE_STATE_LOCK);
+        }
+        drop(turn);
+    }
+
+    /// Reads the log again when other writers changed it since this one last
+    /// looked, and after a torn tail. The tree has to extend the one this
+    /// writer knows.
+    fn catch_up(&mut self, sweep: bool) -> Result<()> {
+        let known = self.tree_state();
+        if !sweep && TreeState::read(&self.store)?.unwrap_or_else(TreeState::empty) == known {
+            return Ok(());
+        }
+        let loaded = Self::load(&self.store, &self.keys, &self.manifest, sweep)?;
+        let now = TreeState {
+            size: loaded.frontier.size(),
+            root: loaded.frontier.root(),
+        };
+        if known.size > now.size || !extends(&self.store, &known, &now)? {
+            return Err(Error::Corrupt {
+                path: TREE_STATE.to_string(),
+                reason: format!(
+                    "the tree of size {} and root {} does not extend the tree of size {} and root {} this writer appended to",
+                    now.size,
+                    rfc9162::hex(&now.root),
+                    known.size,
+                    rfc9162::hex(&known.root)
+                ),
+            });
+        }
+        self.frontier = loaded.frontier;
+        self.partial = loaded.partial;
+        self.manifest = loaded.manifest;
+        if loaded.torn_dir.is_some() {
+            self.quarantined = loaded.quarantined;
+            self.torn_dir = loaded.torn_dir;
+        }
+        Ok(())
+    }
+
+    /// The log at the tree state. `known` is a manifest of it read before.
+    fn load(store: &S, keys: &KeyFn, known: &Manifest, sweep: bool) -> Result<Loaded> {
+        let state = TreeState::read(store)?.unwrap_or_else(TreeState::empty);
+        let (quarantined, torn_dir) = if sweep {
+            quarantine(store, state.size)?
+        } else {
+            (Vec::new(), None)
+        };
         let frontier = Frontier::load(store, state.size)?;
         if frontier.root() != state.root {
             return Err(Error::Corrupt {
@@ -161,7 +325,7 @@ impl<S: TileStore> Writer<S> {
             });
         }
         let partial = read_partial_bundle(store, &frontier)?;
-        let manifest = repair_index(store, keys, &frontier)?;
+        let manifest = repair_index(store, keys, &frontier, known)?;
         Ok(Loaded {
             frontier,
             partial,
@@ -198,7 +362,8 @@ impl<S: TileStore> Writer<S> {
     }
 
     /// Store paths open moved aside because the tree state did not cover
-    /// them, and the `.state/torn-<utc>` directory they went to.
+    /// them, and the `.state/torn-<utc>` directory they went to. For a shared
+    /// writer, the last ones it moved, at open or in a later turn.
     #[must_use]
     pub fn quarantined(&self) -> (&[String], Option<&str>) {
         (&self.quarantined, self.torn_dir.as_deref())
@@ -211,7 +376,14 @@ impl<S: TileStore> Writer<S> {
 
     /// Appends entries in order and returns their index range. Nothing is
     /// written when any entry is over 65535 bytes. Bundles, tiles and the
-    /// tree state are each written once for the whole batch.
+    /// tree state are each written once for the whole batch. The entries of
+    /// a batch stand next to each other; a shared writer appends them in one
+    /// turn.
+    ///
+    /// The batch is in the log as a whole or not at all. When the store
+    /// fails ([`Error::Io`]) it can be either, since the tree state may have
+    /// been written: a shared writer that has to know takes the log
+    /// ([`hold`](Self::hold)) and looks at its [`size`](Self::size).
     pub fn append_batch<I>(&mut self, entries: I) -> Result<Range<u64>>
     where
         I: IntoIterator<Item = Vec<u8>>,
@@ -220,10 +392,31 @@ impl<S: TileStore> Writer<S> {
         if let Some(long) = entries.iter().find(|e| e.len() > MAX_ENTRY_LEN) {
             return Err(Error::EntryTooLong(long.len()));
         }
-        let start = self.frontier.size();
         if entries.is_empty() {
-            return Ok(start..start);
+            let size = self.frontier.size();
+            return Ok(size..size);
         }
+        let held = self.held();
+        self.hold()?;
+        let turn = Turn { writer: self, held };
+        let torn = turn.writer.begin_writing();
+        let appended = turn.writer.write_batch(entries)?;
+        if let Some(shared) = &mut turn.writer.shared {
+            shared.torn = torn;
+        }
+        Ok(appended)
+    }
+
+    /// Marks the store as torn, for a shared writer, until the changes that
+    /// follow are whole, and says whether it was before.
+    fn begin_writing(&mut self) -> bool {
+        self.shared
+            .as_mut()
+            .is_some_and(|shared| std::mem::replace(&mut shared.torn, true))
+    }
+
+    fn write_batch(&mut self, entries: Vec<Vec<u8>>) -> Result<Range<u64>> {
+        let start = self.frontier.size();
         let mut frontier = self.frontier.clone();
         let mut partial = self.partial.clone();
         let mut completed: Vec<(Tile, Vec<Hash>)> = Vec::new();
@@ -321,10 +514,31 @@ impl<S: TileStore> Writer<S> {
     /// [`Error::OutOfRange`], any other tree [`Error::Corrupt`], so the
     /// signer never signs a checkpoint inconsistent with one it signed.
     /// Returns the note.
+    ///
+    /// A shared writer signs the tree it last saw, in a turn of its own when
+    /// it does not hold the log; after [`hold`](Self::hold) that is the tree
+    /// of every writer's entries.
     pub fn checkpoint(&self, signer: &Signer, origin: &str) -> Result<Note> {
-        let body = format!("{}\n", std::process::id());
+        let own;
+        let turn = match &self.shared {
+            None => None,
+            Some(Shared {
+                turn: Some(turn), ..
+            }) => Some(turn),
+            Some(shared) => {
+                own = turn_in_time((shared.take)(&self.store, shared.wait), PUBLISH_LOCK)?;
+                Some(&own)
+            }
+        };
+        let body = turn.map_or_else(|| format!("{}\n", std::process::id()), StoreTurn::lock_text);
         if !self.store.create_new(PUBLISH_LOCK, body.as_bytes())? {
-            return Err(Error::Locked(PUBLISH_LOCK.to_string()));
+            let left = match (turn, self.store.get(PUBLISH_LOCK)?) {
+                (Some(turn), Some(lock)) => turn.follows(&lock),
+                _ => false,
+            };
+            if !left {
+                return Err(Error::Locked(PUBLISH_LOCK.to_string()));
+            }
         }
         let result = self.publish(signer, origin);
         let _ = self.store.delete(PUBLISH_LOCK);
@@ -346,7 +560,11 @@ impl<S: TileStore> Writer<S> {
                         self.size()
                     )));
                 }
-                if !self.extends(published.size, &published.root)? {
+                let known = TreeState {
+                    size: published.size,
+                    root: published.root,
+                };
+                if !extends(&self.store, &known, &self.tree_state())? {
                     return Err(Error::Corrupt {
                         path: CHECKPOINT.to_string(),
                         reason: format!(
@@ -371,31 +589,6 @@ impl<S: TileStore> Writer<S> {
         Ok(note)
     }
 
-    /// Whether the tree of `size` leaves with `root`, at most the log's size,
-    /// is a prefix of the log's tree: the empty tree's root, the log's own
-    /// root at its size, or a consistency proof from the tiles that checks.
-    fn extends(&self, size: u64, root: &Hash) -> Result<bool> {
-        if size == 0 {
-            return Ok(*root == rfc9162::root(&[]));
-        }
-        if size == self.size() {
-            return Ok(*root == self.root());
-        }
-        let reader = TileHashReader::new(&self.store, self.size(), self.root());
-        let proof = reader
-            .consistency_proof(size)?
-            .ok_or_else(|| Error::OutOfRange(format!("no consistency proof from size {size}")))?;
-        let width =
-            |n: u64| usize::try_from(n).map_err(|_| Error::OutOfRange(format!("tree size {n}")));
-        Ok(rfc9162::verify_consistency(
-            width(size)?,
-            &rfc9162::hex(root),
-            width(self.size())?,
-            &rfc9162::hex(&self.root()),
-            &proof,
-        ))
-    }
-
     fn remove_partials(&self, full_path: &str) -> Result<()> {
         for path in self.store.list(&format!("{full_path}.p"))? {
             self.store.delete(&path)?;
@@ -415,8 +608,91 @@ impl<S: TileStore> Writer<S> {
 
 impl<S: TileStore> Drop for Writer<S> {
     fn drop(&mut self) {
-        let _ = self.store.delete(TREE_STATE_LOCK);
+        if self.shared.is_some() {
+            self.release();
+        } else {
+            let _ = self.store.delete(TREE_STATE_LOCK);
+        }
     }
+}
+
+/// One change of a writer that holds the log, which it gives back with the
+/// change, however that ends, unless it held the log before.
+struct Turn<'a, S: TileStore> {
+    writer: &'a mut Writer<S>,
+    held: bool,
+}
+
+impl<S: TileStore> Drop for Turn<'_, S> {
+    fn drop(&mut self) {
+        if !self.held {
+            self.writer.release();
+        }
+    }
+}
+
+/// A turn at `store` with `.state/treeState.lock` in place for it, and
+/// whether an earlier turn left that lock, which it does when it ends inside
+/// an append.
+fn take_turn<S: TileStore>(
+    store: &S,
+    take: fn(&S, Duration) -> io::Result<StoreTurn>,
+    wait: Duration,
+) -> Result<(StoreTurn, bool)> {
+    let mut attempts = Attempts::over(wait);
+    loop {
+        let turn = turn_in_time(take(store, attempts.left()), TREE_STATE_LOCK)?;
+        if store.create_new(TREE_STATE_LOCK, turn.lock_text().as_bytes())? {
+            return Ok((turn, false));
+        }
+        if let Some(lock) = store.get(TREE_STATE_LOCK)? {
+            if turn.follows(&lock) {
+                return Ok((turn, true));
+            }
+        }
+        // A writer that holds the log for good has the lock. The turn is no
+        // use until it goes, and its changes may need the store meanwhile.
+        drop(turn);
+        if !attempts.pause() {
+            return Err(Error::Locked(TREE_STATE_LOCK.to_string()));
+        }
+    }
+}
+
+/// A turn that did not come in time is `Error::Locked` on `path`.
+fn turn_in_time(turn: io::Result<StoreTurn>, path: &str) -> Result<StoreTurn> {
+    turn.map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            Error::Locked(path.to_string())
+        } else {
+            Error::Io(e)
+        }
+    })
+}
+
+/// Whether the tree `old`, at most as large as `new`, is a prefix of the
+/// tree `new` the tiles are complete to: the empty tree's root, the same
+/// root at the same size, or a consistency proof from the tiles that checks.
+fn extends(store: &impl TileStore, old: &TreeState, new: &TreeState) -> Result<bool> {
+    if old.size == 0 {
+        return Ok(*old == TreeState::empty());
+    }
+    if old.size == new.size {
+        return Ok(old.root == new.root);
+    }
+    let reader = TileHashReader::new(store, new.size, new.root);
+    let proof = reader
+        .consistency_proof(old.size)?
+        .ok_or_else(|| Error::OutOfRange(format!("no consistency proof from size {}", old.size)))?;
+    let width =
+        |n: u64| usize::try_from(n).map_err(|_| Error::OutOfRange(format!("tree size {n}")));
+    Ok(rfc9162::verify_consistency(
+        width(old.size)?,
+        &rfc9162::hex(&old.root),
+        width(new.size)?,
+        &rfc9162::hex(&new.root),
+        &proof,
+    ))
 }
 
 /// What open loads before the writer exists.
@@ -432,9 +708,14 @@ struct Loaded {
 /// the sealed bundles are dropped, those that are missing are built from the
 /// bundle along with its sidecar, and the manifest is rewritten when anything
 /// changed. A row that is there and does not match its sidecar is refused.
-fn repair_index(store: &impl TileStore, keys: &KeyFn, frontier: &Frontier) -> Result<Manifest> {
+fn repair_index(
+    store: &impl TileStore,
+    keys: &KeyFn,
+    frontier: &Frontier,
+    known: &Manifest,
+) -> Result<Manifest> {
     let full = Layout::new(frontier.size()).full_bundles();
-    let (mut manifest, mut changed) = Manifest::read_first(store, full)?;
+    let (mut manifest, mut changed) = Manifest::read_first(store, full, known)?;
     for index in manifest.bundles.len() as u64..full {
         let path = entries_path(index, TILE_WIDTH as u16);
         let bytes = store.get(&path)?.ok_or_else(|| Error::Corrupt {
@@ -615,10 +896,7 @@ impl<S: TileStore> Reader<S> {
     /// A reader at the tree state the store holds, with the log's key
     /// function; the empty tree for a store without a state.
     pub fn open(store: S, keys: KeyFn) -> Result<Self> {
-        let state = TreeState::read(&store)?.unwrap_or(TreeState {
-            size: 0,
-            root: rfc9162::root(&[]),
-        });
+        let state = TreeState::read(&store)?.unwrap_or_else(TreeState::empty);
         Self::at(store, state.size, state.root, keys)
     }
 
@@ -626,7 +904,7 @@ impl<S: TileStore> Reader<S> {
     /// verified checkpoint opens a log.
     pub fn at(store: S, size: u64, root: Hash, keys: KeyFn) -> Result<Self> {
         let full = Layout::new(size).full_bundles();
-        let (manifest, _) = Manifest::read_first(&store, full)?;
+        let (manifest, _) = Manifest::read_first(&store, full, &Manifest::default())?;
         Ok(Self {
             hashes: TileHashReader::new(store, size, root),
             keys,

@@ -205,21 +205,33 @@ impl Manifest {
     /// empty for a store without one.
     pub fn read(store: &impl TileStore) -> Result<Self> {
         let manifest = Self::read_unchecked(store)?;
-        manifest.check_sidecars(store)?;
+        manifest.check_sidecars(store, 0)?;
         Ok(manifest)
     }
 
     /// The rows of the first `bundles` bundles, checked against their
     /// sidecars, and whether the manifest has more of them. An append that
     /// ended between the manifest and the tree state leaves such a row, and
-    /// its sidecar is quarantined with the rest of that append.
-    pub(crate) fn read_first(store: &impl TileStore, bundles: u64) -> Result<(Self, bool)> {
+    /// its sidecar is quarantined with the rest of that append. Rows that
+    /// `known` begins with too were checked when it was read, and are not
+    /// again.
+    pub(crate) fn read_first(
+        store: &impl TileStore,
+        bundles: u64,
+        known: &Self,
+    ) -> Result<(Self, bool)> {
         let mut manifest = Self::read_unchecked(store)?;
         let more = manifest.bundles.len() as u64 > bundles;
         if more {
             manifest.bundles.truncate(bundles as usize);
         }
-        manifest.check_sidecars(store)?;
+        let checked = manifest
+            .bundles
+            .iter()
+            .zip(&known.bundles)
+            .take_while(|(row, known)| row == known)
+            .count();
+        manifest.check_sidecars(store, checked)?;
         Ok((manifest, more))
     }
 
@@ -257,10 +269,10 @@ impl Manifest {
         }
     }
 
-    /// Checks each row against `tile/index/<index>`: the sidecar hash, the
-    /// pair count, and `min`/`max` from [`Sidecar::key_range`].
-    fn check_sidecars(&self, store: &impl TileStore) -> Result<()> {
-        for row in &self.bundles {
+    /// Checks each row from `from` on against `tile/index/<index>`: the sidecar
+    /// hash, the pair count, and `min`/`max` from [`Sidecar::key_range`].
+    fn check_sidecars(&self, store: &impl TileStore, from: usize) -> Result<()> {
+        for row in &self.bundles[from..] {
             let path = index_path(row.index);
             let bytes = match store.get(&path)? {
                 Some(bytes) => bytes,

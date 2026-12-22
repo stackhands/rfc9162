@@ -20,14 +20,18 @@
 //! Writers that share a pack ([`PackStore::open_shared`]) take
 //! `<pack>.lock` for each change rather than for their lifetime: under the
 //! lock a writer reads what the others appended, drops a torn tail a crashed
-//! writer left, applies its change and releases. A shared writer and an
-//! exclusive one ([`PackStore::open`]) still exclude each other through the
-//! same lock file.
+//! writer left, applies its change and releases. For a turn
+//! ([`SharedStore::turn`]) it takes the lock once for all the changes of the
+//! turn. A shared writer and an exclusive one ([`PackStore::open`]) still
+//! exclude each other through the same lock file.
 //!
 //! One writer at a time: the writer holds `<pack>.lock`, created
 //! exclusively and removed when the store is dropped, the way the tile
 //! log's own locks work; a crash leaves it, and [`PackStore::break_lock`]
-//! removes it once the operator knows no writer is alive. Readers open the
+//! removes it once the operator knows no writer is alive. Shared writers
+//! first take the kernel lock on `<pack>.turn` ([`crate::turn`]), which ends
+//! with their process, so the `<pack>.lock` of one that crashed is known to
+//! be left over and the next writer removes it. Readers open the
 //! pack without a lock and see every record whose digest holds; a reader
 //! re-reads the tail before each operation, so it sees what a writer has
 //! appended since, and reopens the pack after a compaction.
@@ -37,12 +41,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::store::TileStore;
+use crate::turn::{beside, busy, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD};
 
 static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -127,6 +132,9 @@ struct Inner {
     dead: bool,
     /// Parent directory fsync is still owed after a compaction rename.
     dir_sync: bool,
+    /// What a turn at this handle holds. Changes meanwhile are part of the
+    /// turn and take no lock of their own.
+    turn: Option<ChangeLock>,
 }
 
 /// A [`TileStore`] over one append-only file.
@@ -136,7 +144,7 @@ pub struct PackStore {
     /// Takes the lock per change ([`PackStore::open_shared`]) and waits up to
     /// this long for it; `None` for an exclusive writer or a reader.
     shared: Option<Duration>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     /// Exclusive lock fd. Drop unlinks it only while it is still `<pack>.lock`.
     lock_file: Option<File>,
 }
@@ -144,13 +152,24 @@ pub struct PackStore {
 /// How long a shared writer waits for `<pack>.lock` before giving up.
 pub const SHARED_LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// `<pack>.lock` held for one change. Drop unlinks it only if this fd is still that path.
+/// What a shared writer holds for one change or one turn. The lock file goes
+/// before the turn does, so the next writer finds a lock file only when this
+/// one did not live to remove it.
 struct ChangeLock {
+    /// Nothing at a handle that holds `<pack>.lock` for good.
+    _lock: Option<LockFile>,
+    /// Nothing where there is no kernel lock.
+    _turn: Option<FileTurn>,
+}
+
+/// `<pack>.lock` with the file that was made to be it. Drop unlinks it only
+/// if this fd is still that path.
+struct LockFile {
     path: PathBuf,
     file: File,
 }
 
-impl Drop for ChangeLock {
+impl Drop for LockFile {
     fn drop(&mut self) {
         release_lock(&self.file, &self.path);
         let _ = sync_parent(&self.path);
@@ -179,7 +198,7 @@ impl PackStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let lock_file = take_lock(&lock_path(&path))?;
+        let lock_file = take_exclusive(&path)?;
         let mut store = match Self::open_with(path.clone(), true) {
             Ok(store) => store,
             Err(e) => {
@@ -221,7 +240,7 @@ impl PackStore {
         // Creating the file writes its magic, which happens under the lock so
         // two writers creating it at once do not both write it.
         let store = {
-            let _lock = acquire(&lock_path(&path), wait)?;
+            let _lock = acquire(&path, wait)?;
             let mut store = Self::open_with(path, true)?;
             store.shared = Some(wait);
             store
@@ -347,6 +366,7 @@ impl PackStore {
         // failure does not undo that, and must not report the compaction as
         // failed: the caller would keep writing a handle that is current.
         let dir_sync = sync_parent(&self.path).is_err();
+        let turn = inner.turn.take();
         *inner = Inner {
             file,
             valid_len: offset,
@@ -354,6 +374,7 @@ impl PackStore {
             live_bytes,
             dead: false,
             dir_sync,
+            turn,
         };
         Ok(Compacted {
             before,
@@ -381,7 +402,7 @@ impl PackStore {
             path,
             writer,
             shared: None,
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             lock_file: None,
         })
     }
@@ -405,20 +426,62 @@ impl PackStore {
 
     /// For a shared writer, takes the lock, reads what other writers appended
     /// and drops a torn tail a crashed writer left; the change follows while
-    /// the returned lock is held. Nothing for an exclusive writer.
+    /// the returned lock is held. Nothing for an exclusive writer, or during
+    /// a turn, which began with the same steps.
     fn begin(&self, inner: &mut Inner) -> io::Result<Option<ChangeLock>> {
         self.retry_dir(inner);
         let Some(wait) = self.shared else {
             return Ok(None);
         };
-        let lock = acquire(&lock_path(&self.path), wait)?;
+        if inner.turn.is_some() {
+            return Ok(None);
+        }
+        let lock = acquire(&self.path, wait)?;
+        self.follow(inner)?;
+        Ok(Some(lock))
+    }
+
+    /// Reads what other writers appended and drops a torn tail, with the lock
+    /// held.
+    fn follow(&self, inner: &mut Inner) -> io::Result<()> {
         self.refresh(inner)?;
         let len = inner.file.metadata()?.len();
         if len > inner.valid_len {
             inner.file.set_len(inner.valid_len)?;
             inner.file.sync_all()?;
         }
-        Ok(Some(lock))
+        Ok(())
+    }
+
+    /// One attempt at a turn: `None` while another turn at this handle, or
+    /// another writer of the pack, is there.
+    fn try_turn(&self) -> io::Result<Option<StoreTurn>> {
+        let mut inner = self.lock_inner()?;
+        if inner.turn.is_some() {
+            return Ok(None);
+        }
+        let Some(turn) = FileTurn::try_take(&turn_path(&self.path))? else {
+            return Ok(None);
+        };
+        let order = turn.order().to_string();
+        let held = if self.shared.is_some() {
+            let Some(lock) = lock_in_turn(&self.path, &turn)? else {
+                return Ok(None);
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        let held = ChangeLock {
+            _lock: held,
+            _turn: Some(turn),
+        };
+        self.follow(&mut inner)?;
+        inner.turn = Some(held);
+        Ok(Some(StoreTurn::new(
+            order,
+            PackTurn(Arc::clone(&self.inner)),
+        )))
     }
 
     /// Reads records a writer appended since, or reopens the pack when a
@@ -430,7 +493,9 @@ impl PackStore {
         }
         let meta = fs::metadata(&self.path)?;
         if file_replaced(&meta, &inner.file)? {
-            *inner = load(&self.path, self.writer)?;
+            let fresh = load(&self.path, self.writer)?;
+            let turn = inner.turn.take();
+            *inner = Inner { turn, ..fresh };
             return Ok(());
         }
         if meta.len() > inner.valid_len {
@@ -506,6 +571,7 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         live_bytes: PACK_MAGIC.len() as u64 + index_len(0, 0),
         dead: false,
         dir_sync: false,
+        turn: None,
     };
     let len = inner.file.metadata()?.len();
     if len == 0 {
@@ -635,6 +701,34 @@ impl TileStore for PackStore {
     }
 }
 
+/// A turn holds the kernel lock on `<pack>.turn`, and `<pack>.lock` unless
+/// the handle does for good. The changes the turn is for go through the same
+/// handle.
+impl SharedStore for PackStore {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        self.need_writer()?;
+        // The mutex is free between two attempts: the turn that is waited for
+        // may be at this handle, and has changes to make through it.
+        wait_for(
+            self.path.display(),
+            wait,
+            || next_in_line(&self.path),
+            || self.try_turn(),
+        )
+    }
+}
+
+/// The turn at a pack handle, given back on drop.
+struct PackTurn(Arc<Mutex<Inner>>);
+
+impl Drop for PackTurn {
+    fn drop(&mut self) {
+        // Under the mutex: a change that began as part of this turn ends
+        // before the locks go.
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).turn = None;
+    }
+}
+
 fn create_compact_temp(pack_path: &Path) -> io::Result<(PathBuf, File)> {
     let parent = pack_path
         .parent()
@@ -685,34 +779,144 @@ fn check_path(path: &str) -> io::Result<()> {
 }
 
 fn lock_path(pack: &Path) -> PathBuf {
-    let mut name = pack.as_os_str().to_owned();
-    name.push(".lock");
-    PathBuf::from(name)
+    beside(pack, ".lock")
 }
 
-/// Takes `lock` for one change, retrying with a growing pause until `wait`
-/// has passed.
-fn acquire(lock: &Path, wait: Duration) -> io::Result<ChangeLock> {
-    let start = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    loop {
-        match take_lock(lock) {
-            Ok(file) => {
-                return Ok(ChangeLock {
-                    path: lock.to_path_buf(),
-                    file,
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < wait => {
-                std::thread::sleep(pause.min(wait.saturating_sub(start.elapsed())));
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            Err(e) => return Err(e),
-        }
+fn turn_path(pack: &Path) -> PathBuf {
+    beside(pack, ".turn")
+}
+
+/// Takes the locks of `pack` for one change, waiting up to `wait` for them.
+fn acquire(pack: &Path, wait: Duration) -> io::Result<ChangeLock> {
+    wait_for(
+        lock_path(pack).display(),
+        wait,
+        || next_in_line(pack),
+        || try_acquire(pack),
+    )
+}
+
+/// One attempt at the place next in line for a turn at `pack`, which is
+/// nothing to wait for where there is no kernel lock.
+fn next_in_line(pack: &Path) -> io::Result<Option<Option<FileTurn>>> {
+    match FileTurn::try_next(&turn_path(pack)) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(None)),
+        next => Ok(next?.map(Some)),
     }
 }
 
+/// One attempt at the locks of `pack` for a change: `None` while another
+/// writer has them. Without a kernel lock `<pack>.lock` is the only one, and
+/// one that a crash left stays until [`PackStore::break_lock`].
+fn try_acquire(pack: &Path) -> io::Result<Option<ChangeLock>> {
+    let turn = match FileTurn::try_take(&turn_path(pack)) {
+        Ok(Some(turn)) => turn,
+        Ok(None) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            let path = lock_path(pack);
+            return Ok(new_lock(&path, &lock_token())?.map(|file| ChangeLock {
+                _lock: Some(LockFile { path, file }),
+                _turn: None,
+            }));
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(lock_in_turn(pack, &turn)?.map(|lock| ChangeLock {
+        _lock: Some(lock),
+        _turn: Some(turn),
+    }))
+}
+
+/// `<pack>.lock` for a writer whose turn it is: `None` while a writer that
+/// takes no turns has it. One that an earlier turn left is removed first.
+fn lock_in_turn(pack: &Path, turn: &FileTurn) -> io::Result<Option<LockFile>> {
+    let path = lock_path(pack);
+    let file = match link_lock(pack, &path, turn)? {
+        Some(file) => Some(file),
+        None if clear_left(&path, turn)? => link_lock(pack, &path, turn)?,
+        None => None,
+    };
+    Ok(file.map(|file| LockFile { path, file }))
+}
+
+/// Makes the file of `turn` be `<pack>.lock` as well, so that the lock has
+/// its text from the moment it is there; `None` when something else is. The
+/// text is written while no lock names the file.
+fn link_lock(pack: &Path, lock: &Path, turn: &FileTurn) -> io::Result<Option<File>> {
+    if lock.symlink_metadata().is_ok() {
+        return Ok(None);
+    }
+    let text = turn.lock_text();
+    let mut file = turn.file().try_clone()?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(text.as_bytes())?;
+    match fs::hard_link(turn_path(pack), lock) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        // A file system without hard links: the lock is there a moment
+        // before its text, and a crash in that moment takes `break_lock`.
+        Err(_) => new_lock(lock, &text),
+    }
+}
+
+/// Removes the lock at `path` when an earlier turn left it, and says whether
+/// the path is free.
+fn clear_left(path: &Path, turn: &FileTurn) -> io::Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    if !turn.follows(&text) {
+        return Ok(false);
+    }
+    release_lock(&file, path);
+    Ok(true)
+}
+
+/// `<pack>.lock` for the one writer of a pack. One that a crashed shared
+/// writer left is removed first.
+fn take_exclusive(pack: &Path) -> io::Result<File> {
+    let lock = lock_path(pack);
+    let refused = match take_lock(&lock) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => e,
+        other => return other,
+    };
+    let left_in_a_turn = fs::read(&lock).is_ok_and(|text| text.starts_with(TURN_WORD.as_bytes()));
+    if left_in_a_turn {
+        // Where the turn cannot be had, nobody can tell that the lock is
+        // left over, and it is respected.
+        if let Ok(Some(turn)) = FileTurn::try_take(&turn_path(pack)) {
+            if clear_left(&lock, &turn)? {
+                return take_lock(&lock);
+            }
+        }
+    }
+    Err(refused)
+}
+
 fn take_lock(lock: &Path) -> io::Result<File> {
+    new_lock(lock, &lock_token())?.ok_or_else(|| busy(lock.display()))
+}
+
+/// Text no other lock has.
+fn lock_token() -> String {
+    format!(
+        "{} {} {}\n",
+        std::process::id(),
+        LOCK_SEQ.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+/// Creates `lock` with `text` in it; `None` when it is there already.
+fn new_lock(lock: &Path, text: &str) -> io::Result<Option<File>> {
     match OpenOptions::new()
         .read(true)
         .write(true)
@@ -720,16 +924,7 @@ fn take_lock(lock: &Path) -> io::Result<File> {
         .open(lock)
     {
         Ok(mut file) => {
-            let token = format!(
-                "{} {} {}\n",
-                std::process::id(),
-                LOCK_SEQ.fetch_add(1, Ordering::Relaxed),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            if let Err(e) = file.write_all(token.as_bytes()) {
+            if let Err(e) = file.write_all(text.as_bytes()) {
                 let _ = fs::remove_file(lock);
                 return Err(e);
             }
@@ -737,12 +932,9 @@ fn take_lock(lock: &Path) -> io::Result<File> {
                 let _ = fs::remove_file(lock);
                 return Err(e);
             }
-            Ok(file)
+            Ok(Some(file))
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("{} is held by another writer", lock.display()),
-        )),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1459,6 +1651,7 @@ mod tests {
             live_bytes: 0,
             dead: false,
             dir_sync: false,
+            turn: None,
         };
         let len = file.seek(SeekFrom::End(0)).unwrap();
         read_index(&mut inner, len).unwrap();

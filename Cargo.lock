@@ -297,6 +297,7 @@ dependencies = [
  "ed25519-dalek",
  "miniz_oxide",
  "rfc9162",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
