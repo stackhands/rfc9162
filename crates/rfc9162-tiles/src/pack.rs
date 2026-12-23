@@ -710,13 +710,21 @@ fn acquire(lock: &Path, wait: Duration) -> io::Result<ChangeLock> {
                     file,
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < wait => {
+            Err(e) if may_come_free(&e) && start.elapsed() < wait => {
                 std::thread::sleep(pause.min(wait.saturating_sub(start.elapsed())));
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Whether a lock that was not taken may be had a moment later. While its
+/// holder removes the lock file, Windows refuses to open that name with
+/// `PermissionDenied`.
+fn may_come_free(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock
+        || cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn take_lock(lock: &Path) -> io::Result<File> {
