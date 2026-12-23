@@ -450,21 +450,27 @@ impl PackStore {
     }
 
     /// Reads what other writers appended and drops a torn tail, while `lock`
-    /// is held. The path is opened for that, since a network file system may
-    /// otherwise answer for the file it named before another machine
-    /// compacted the pack.
+    /// is held.
+    ///
+    /// On a network file system another machine can have compacted the pack
+    /// without this one knowing. The path is opened for that, since a look at
+    /// it may be answered from memory. The number of the file that is open
+    /// here tells nothing once the server deleted it, because the pack in its
+    /// place can have the same one. A lock on it does: the server has none
+    /// for a file that is gone.
     fn follow(&self, inner: &mut Inner, lock: &ChangeLock) -> io::Result<()> {
         let now = File::open(&self.path)?;
-        let seen = see_others(&now);
-        if lock.turn.is_some() {
-            // Appending to less than what the others appended would overwrite
-            // it, so a writer has to know that it sees all of it.
-            seen?;
-        }
-        let meta = now.metadata()?;
-        if file_replaced(&meta, &inner.file)? {
+        let turn = lock.turn.is_some();
+        // Without kernel locks an error may say no more than that.
+        let gone = see_others(&inner.file).is_err_and(|e| turn || stale(&e));
+        if gone || file_replaced(&now.metadata()?, &inner.file)? {
+            if turn {
+                // Appending to less than what the others appended would
+                // overwrite it, so a writer has to know that it sees all.
+                see_others(&now)?;
+            }
             self.reload(inner)?;
-        } else if meta.len() > inner.valid_len {
+        } else if inner.file.metadata()?.len() > inner.valid_len {
             scan(inner)?;
         }
         if inner.file.metadata()?.len() > inner.valid_len {
@@ -527,11 +533,15 @@ impl PackStore {
         if file_replaced(&meta, &inner.file)? {
             return self.reload(inner);
         }
-        if meta.len() > inner.valid_len {
+        // Longer: another writer appended. Shorter than the records read from
+        // it: a compacted pack that has the number of the file that is gone.
+        if meta.len() != inner.valid_len {
             // Pages from before these records would make one of them look
             // damaged, and the scan would pass over it. Without the lock the
             // scan reads what there is, as on a local file system.
-            let _ = see_others(&inner.file);
+            if see_others(&inner.file).is_err_and(|e| stale(&e)) {
+                return self.reload(inner);
+            }
             scan(inner)?;
         }
         Ok(())
@@ -589,11 +599,18 @@ fn settle(inner: &mut Inner) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the path names another file than `file`. One that a network file
-/// system has no more is one that another machine replaced.
+/// Whether an error says that a network file system has no such file any
+/// more. The pack is there as long as its path is, so another machine put a
+/// new one in the place of this one.
+fn stale(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::StaleNetworkFileHandle
+}
+
+/// Whether the path names another file than `file`, as far as their numbers
+/// tell. See [`PackStore::follow`] for how far that is.
 fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
     let fd = match file.metadata() {
-        Err(e) if e.kind() == io::ErrorKind::StaleNetworkFileHandle => return Ok(true),
+        Err(e) if stale(&e) => return Ok(true),
         fd => fd?,
     };
     #[cfg(unix)]
@@ -1861,6 +1878,38 @@ mod tests {
         drop(turn);
         let reader = PackStore::open_read(&pack).unwrap();
         assert_eq!(reader.list("").unwrap(), ["a", "b"]);
+    }
+
+    /// As on a network file system after another machine compacted the pack
+    /// twice: the file that is open here is gone, and the pack has its
+    /// number. A descriptor that only names the pack stands in for the one of
+    /// such a file, since it has the number and gets no lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pack_with_the_number_of_a_file_that_is_gone_is_read_again() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let open = || PackStore::open_shared_waiting(&pack, Duration::ZERO).unwrap();
+        let (here, there) = (open(), open());
+        here.put("a", b"1").unwrap();
+        there.put("b", b"2").unwrap();
+        there.compact().unwrap();
+
+        let mut names = File::options();
+        names
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::PATH.bits() as i32);
+        let gone = names.open(&pack).unwrap();
+        assert!(!file_replaced(&fs::metadata(&pack).unwrap(), &gone).unwrap());
+        assert!(see_others(&gone).is_err());
+        here.inner.lock().unwrap().file = gone;
+
+        here.compact().unwrap();
+        here.put("c", b"3").unwrap();
+        let reader = PackStore::open_read(&pack).unwrap();
+        assert_eq!(reader.list("").unwrap(), ["a", "b", "c"]);
     }
 
     #[test]
