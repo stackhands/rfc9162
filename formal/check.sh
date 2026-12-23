@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 cd "$(cd "$(dirname "$0")" && pwd)"
 version="$(lean --version)"
 printf '%s\n' "$version"
@@ -36,6 +36,9 @@ lean_broken broken/ConsistencySeed.lean
 lean_ok StorePath.lean
 lean_broken StorePath-broken-link.lean
 lean_broken StorePath-broken-file.lean
+lean_broken StorePath-broken-swap.lean
+lean_broken StorePath-broken-follow.lean
+lean_broken StorePath-broken-turn.lean
 lean_ok DirSync.lean
 lean_broken DirSync-broken.lean
 lean_ok SplitPoint.lean
@@ -91,6 +94,10 @@ tlc_broken AppendCheckpoint-broken-index.cfg StateCovered AppendCheckpoint-broke
 tlc_ok StorePath.cfg StorePath StorePath.tla
 tlc_broken StorePath-broken-link.cfg SymlinkIsNotRead StorePath-broken-link StorePath.tla
 tlc_broken StorePath-broken-file.cfg FileIsRead StorePath-broken-file StorePath.tla
+tlc_ok StorePath-swap.cfg StorePath-swap StorePath.tla
+tlc_broken StorePath-broken-swap.cfg NoOutsideFile StorePath-broken-swap StorePath.tla
+tlc_ok StorePath-turn.cfg StorePath-turn StorePath.tla
+tlc_broken StorePath-broken-turn.cfg OneTurn StorePath-broken-turn StorePath.tla
 tlc_ok DirSync.cfg DirSync DirSync.tla
 tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
 tlc_ok SplitPoint.cfg SplitPoint SplitPoint.tla

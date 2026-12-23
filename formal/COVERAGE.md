@@ -70,7 +70,7 @@ TLA2TOOLS=/path/to/tla2tools.jar pixi run formal
 ## PosixStore paths
 
 `formal/StorePath.lean` and `formal/StorePath.tla` cover `PosixStore` path open in `crates/rfc9162-tiles/src/store.rs`.
-The functions are `get`, `put`, `create_new`, `delete`, `rename`, `list` and `exists`.
+The functions are `get`, `put`, `create_new`, `delete`, `rename`, `list`, `exists` and `turn`.
 On Unix each component below the root is opened from its parent directory.
 A symbolic link is not followed.
 The root path the caller passed may still be a link.
@@ -90,6 +90,28 @@ Lean 4 must reject each broken file with the output "is false".
 `formal/StorePath.cfg` sets `FollowLink` and `SkipFile` false.
 `formal/StorePath-broken-link.cfg` sets `FollowLink` true, and `SymlinkIsNotRead` fails.
 `formal/StorePath-broken-file.cfg` sets `SkipFile` true, and `FileIsRead` fails.
+`createsOutside` is true only when the held descriptor is dropped.
+`createsOutside` also needs an open that follows a swapped name.
+`swap_creates_no_outside` says a turn with `followSwap` false creates files only inside the store.
+`held_descriptor_creates_no_outside` says the held descriptor creates no outside file.
+`formal/StorePath-broken-swap.lean` follows the swapped name, and `held_descriptor_creates_no_outside` fails.
+`formal/StorePath-broken-follow.lean` creates an outside file when `followSwap` is false, and `swap_creates_no_outside` fails.
+`NoOutsideFile` says the turn creates no file outside the store.
+`formal/StorePath-swap.cfg` opens the held descriptor, and `NoOutsideFile` holds.
+`formal/StorePath-broken-swap.cfg` follows the swapped name, and `NoOutsideFile` fails.
+The swap bound is one directory name, one swap, and one open.
+
+`afterWait` in `formal/StorePath.lean` covers the check of `.state` after `FileTurn::take_at` returns in `PosixStore::turn`.
+`replaced_state_keeps_one_turn` says at most one writer holds the turn when `.state` is replaced during the wait.
+`formal/StorePath-broken-turn.lean` keeps the turn without that check, and `replaced_state_keeps_one_turn` fails.
+`AfterWait` in `formal/StorePath.tla` covers the same check.
+`OneTurn` says at most one writer holds the turn.
+`formal/StorePath-turn.cfg` checks `.state` again after the wait, and `OneTurn` holds.
+`formal/StorePath-broken-turn.cfg` keeps the turn without that check, and `OneTurn` fails.
+The turn bound is two writers, two directories, and one replacement of `.state` during a wait.
+A replacement of `.state` after `turn` returns is outside this bound.
+Two writers can then hold the turn, as on develop.
+The eight-step check keeps one copy of each reached state.
 
 ## New directories
 
