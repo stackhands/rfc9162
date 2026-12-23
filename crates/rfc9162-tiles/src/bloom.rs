@@ -1,6 +1,11 @@
 //! A split-block Bloom filter: 256-bit blocks, one block per key, one bit in
 //! each of the block's eight 32-bit words. A probe touches one cache line.
 //! At 10 bits per key the false-positive rate is about 1 percent.
+//! The filter is Bloom's (Commun. ACM 13, 422 (1970),
+//! <https://doi.org/10.1145/362686.362692>).
+//! One block per key, so a probe touches one cache line, is the construction
+//! of Putze, Sanders and Singler (ACM J. Exp. Algorithmics 14 (2009),
+//! <https://doi.org/10.1145/1498698.1594230>).
 //!
 //! Keys are hashed with SHA-256; the first eight bytes, little-endian, pick
 //! the block (high half) and the bits (low half). The bit of word `i` is

@@ -5,7 +5,8 @@
 //! A checkpoint is three lines, the origin, the decimal size and the base64
 //! root, plus optional extension lines. A note is that text, a blank line
 //! and signature lines `— <name> base64(key id || signature)`. A log signs
-//! the note text with Ed25519 under key id
+//! the note text with Ed25519 (RFC 8032,
+//! <https://doi.org/10.17487/RFC8032>) under key id
 //! `SHA-256(name || 0x0A || 0x01 || public key)[:4]`; a witness cosigns the
 //! lines `cosignature/v1`, `time <posix seconds>` and the checkpoint lines,
 //! under key id `SHA-256(name || 0x0A || 0x04 || public key)[:4]`, with the

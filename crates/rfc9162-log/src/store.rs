@@ -1,4 +1,6 @@
 //! The store behind [`AuthenticatedLog`]: sorted runs over [`rfc9162_tiles`],
+//! the log-structured merge-tree of O'Neil, Cheng, Gawlick and O'Neil
+//! (Acta Inform. 33, 351 (1996), <https://doi.org/10.1007/s002360050048>),
 //! each run's manifest appended to a log so a signed checkpoint covers the
 //! index as well as the entries.
 //!
