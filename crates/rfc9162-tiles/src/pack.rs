@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 use crate::store::TileStore;
 use crate::turn::{beside, busy, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD};
 
-static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The first bytes of a pack file as this version writes it (format v2,
@@ -299,7 +299,7 @@ impl PackStore {
         let _lock = self.begin(&mut inner)?;
         self.refresh(&mut inner)?;
         let before = inner.valid_len;
-        let (temp, mut out) = create_compact_temp(&self.path)?;
+        let (temp, mut out) = create_temp(&self.path, "compacting")?;
         let res = (|| -> io::Result<(u64, BTreeMap<String, Slot>)> {
             out.write_all(PACK_MAGIC)?;
             let current: Vec<(String, Slot)> = inner
@@ -729,7 +729,8 @@ impl Drop for PackTurn {
     }
 }
 
-fn create_compact_temp(pack_path: &Path) -> io::Result<(PathBuf, File)> {
+/// A new file beside the pack, named for what it is made for.
+fn create_temp(pack_path: &Path, what: &str) -> io::Result<(PathBuf, File)> {
     let parent = pack_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -739,8 +740,8 @@ fn create_compact_temp(pack_path: &Path) -> io::Result<(PathBuf, File)> {
         .and_then(|n| n.to_str())
         .unwrap_or("pack");
     loop {
-        let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".{base}.compacting-{}-{seq}", std::process::id()));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{base}.{what}-{}-{seq}", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -839,19 +840,22 @@ fn lock_in_turn(pack: &Path, turn: &FileTurn) -> io::Result<Option<LockFile>> {
     Ok(file.map(|file| LockFile { path, file }))
 }
 
-/// Makes the file of `turn` be `<pack>.lock` as well, so that the lock has
-/// its text from the moment it is there; `None` when something else is. The
-/// text is written while no lock names the file.
+/// Puts `<pack>.lock` in place with the text of `turn` in it from the moment
+/// it is there; `None` when something else is. The text goes to a file of its
+/// own, which is then linked to the path and never written again: where a
+/// kernel lock ends at the machine, a writer on another one has a turn at the
+/// same time, and this lock is what keeps the two apart.
 fn link_lock(pack: &Path, lock: &Path, turn: &FileTurn) -> io::Result<Option<File>> {
     if lock.symlink_metadata().is_ok() {
         return Ok(None);
     }
     let text = turn.lock_text();
-    let mut file = turn.file().try_clone()?;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(text.as_bytes())?;
-    match fs::hard_link(turn_path(pack), lock) {
+    let (temp, mut file) = create_temp(pack, "locking")?;
+    let linked = file
+        .write_all(text.as_bytes())
+        .map(|()| fs::hard_link(&temp, lock));
+    let _ = fs::remove_file(&temp);
+    match linked? {
         Ok(()) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
         // A file system without hard links: the lock is there a moment
@@ -1728,6 +1732,57 @@ mod tests {
         for i in 0..6 {
             assert_eq!(reader.get(&format!("p/{i}")).unwrap(), Some(body(i)));
         }
+    }
+
+    /// The writers of four machines, where a kernel lock ends at the machine:
+    /// each has a turn whenever it wants one, and only `<pack>.lock` keeps
+    /// them apart.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn writers_whose_turns_do_not_exclude_each_other_are_kept_apart_by_the_lock() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let (turn, lock) = (turn_path(&pack), lock_path(&pack));
+        let here = FileTurn::try_take(&turn).unwrap().unwrap();
+
+        // The text of the lock is out of the reach of whoever has the turn's
+        // file open, which is every writer.
+        let held = lock_in_turn(&pack, &here).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), here.lock_text());
+        let file = |path| fs::metadata(path).unwrap().ino();
+        assert_ne!(file(&lock), file(&turn));
+        drop(held);
+        assert!(!lock.exists());
+
+        let writing = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for machine in 0..4 {
+                let turn = here.elsewhere(&format!("machine-{machine}"));
+                let (pack, writing) = (&pack, &writing);
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        let held = loop {
+                            if let Some(held) = lock_in_turn(pack, &turn).unwrap() {
+                                break held;
+                            }
+                            std::thread::yield_now();
+                        };
+                        assert_eq!(writing.fetch_add(1, Ordering::SeqCst), 0);
+                        std::thread::yield_now();
+                        writing.fetch_sub(1, Ordering::SeqCst);
+                        drop(held);
+                    }
+                });
+            }
+        });
+        let left: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left, [turn], "nothing but the file of the turn stays");
     }
 
     #[test]

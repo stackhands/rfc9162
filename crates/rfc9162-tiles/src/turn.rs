@@ -277,9 +277,16 @@ impl FileTurn {
         ))
     }
 
-    /// The locked file.
-    pub(crate) fn file(&self) -> &File {
-        &self.file
+    /// The turn on the same file under another kernel, as another machine has
+    /// it where a kernel lock ends at the machine.
+    #[cfg(all(test, unix, not(target_os = "solaris")))]
+    pub(crate) fn elsewhere(&self, kernel: &str) -> Self {
+        let (_, file) = self.order.split_once('/').unwrap();
+        Self {
+            file: self.file.try_clone().unwrap(),
+            order: format!("{kernel}/{file}"),
+            process: 0,
+        }
     }
 
     pub(crate) fn order(&self) -> &str {
@@ -401,7 +408,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("turn");
         let turn = FileTurn::try_take(&path).unwrap().unwrap();
-        let in_the_child = turn.file().try_clone().unwrap();
+        let in_the_child = turn.file.try_clone().unwrap();
         drop(turn);
         assert!(FileTurn::try_take(&path).unwrap().is_some());
         drop(in_the_child);
@@ -416,7 +423,7 @@ mod tests {
         // The copy as the child sees it: the process that runs is not the one
         // that took the turn.
         let copy = FileTurn {
-            file: turn.file().try_clone().unwrap(),
+            file: turn.file.try_clone().unwrap(),
             order: turn.order().to_string(),
             process: turn.process.wrapping_add(1),
         };

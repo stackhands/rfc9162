@@ -469,6 +469,7 @@ fn a_pack_cut_anywhere_in_an_append_goes_on_whole() {
     let mut writer = Kind::Pack.writer(dir.path());
     writer.append_batch(entries("batch", BATCH)).unwrap();
     drop(writer);
+    let left = Kind::Pack.open(dir.path()).turn(WAIT).unwrap().lock_text();
     let batch = [base.clone(), entries("batch", BATCH)].concat();
     let whole = fs::read(&pack).unwrap();
     let starts = records(&whole, before);
@@ -481,7 +482,7 @@ fn a_pack_cut_anywhere_in_an_append_goes_on_whole() {
             // In place, so that the turns are still those of the writer that
             // was cut short, whose lock is left as well.
             fs::write(&pack, &whole[..cut]).unwrap();
-            fs::hard_link(dir.path().join("pack.turn"), dir.path().join("pack.lock")).unwrap();
+            fs::write(dir.path().join("pack.lock"), &left).unwrap();
             let mut writer = Kind::Pack.writer(dir.path());
             let size = writer.size();
             let want = if size == BASE { &base } else { &batch };
