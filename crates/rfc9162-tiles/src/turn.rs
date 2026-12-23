@@ -31,8 +31,9 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::store::TileStore;
 
@@ -118,6 +119,7 @@ pub(crate) struct Attempts {
 
 const FIRST_PAUSE: Duration = Duration::from_millis(1);
 const LONGEST_PAUSE: Duration = Duration::from_millis(16);
+static JITTER: AtomicU64 = AtomicU64::new(1);
 
 impl Attempts {
     pub(crate) fn over(wait: Duration) -> Self {
@@ -159,6 +161,38 @@ impl Attempts {
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
         true
     }
+
+    /// Pauses for part of the current slot, drawn from its upper half.
+    /// Waiters that sleep the same amount retry together; the extra wait is
+    /// the randomized backoff of Ethernet (Metcalfe and Boggs, Commun. ACM
+    /// 19, 395 (1976), <https://doi.org/10.1145/360248.360253>). `false`
+    /// when the wait is over.
+    pub(crate) fn pause_jittered(&mut self) -> bool {
+        let left = self.left();
+        if left.is_zero() {
+            return false;
+        }
+        let span = self.pause.min(left);
+        let half = span / 2;
+        std::thread::sleep(half + jitter_within(span - half));
+        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+        true
+    }
+}
+
+/// A duration in `0..span`. The clock and a counter keep two waiters in one
+/// process from drawing the same pause.
+fn jitter_within(span: Duration) -> Duration {
+    let nanos = span.as_nanos();
+    if nanos == 0 {
+        return Duration::ZERO;
+    }
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = JITTER.fetch_add(1, Ordering::Relaxed) as u128 | 1;
+    Duration::from_nanos((tick.wrapping_mul(n) % nanos) as u64)
 }
 
 /// Waits up to `wait` for what `turn` gives, at the place that `next` keeps

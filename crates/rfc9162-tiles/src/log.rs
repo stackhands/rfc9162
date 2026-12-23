@@ -2,7 +2,9 @@
 //! tiles and then the tree state; any number of [`Reader`]s read entries and
 //! check them against the tree.
 //!
-//! Write order follows Tessera's POSIX storage: entry bundles, hash tiles,
+//! Write order follows Tessera's POSIX storage
+//! (<https://github.com/transparency-dev/tessera/tree/v1.0.2/storage/posix>):
+//! entry bundles, hash tiles,
 //! index sidecars, the manifest, then `.state/treeState` last, every file
 //! whole or not at all. On open the writer moves anything the tree state does
 //! not cover to `.state/torn-<utc>` and never adopts it silently, and rebuilds
@@ -60,8 +62,7 @@ impl TreeState {
         Self::parse(&text).map(Some)
     }
 
-    /// The state of a log without entries, which a store without a state
-    /// holds.
+    /// The state of a log that has no entries.
     fn empty() -> Self {
         Self {
             size: 0,
@@ -120,6 +121,24 @@ impl TreeState {
     pub fn write(&self, store: &impl TileStore) -> Result<()> {
         store.put(TREE_STATE, self.to_text().as_bytes())?;
         Ok(())
+    }
+
+    /// Rebuilds the state from the entry bundles, checks it against the
+    /// tiles, and writes it. There is nothing to rebuild when no bundle
+    /// decodes to the tree the tiles hold.
+    pub fn recover(store: &impl TileStore) -> Result<Self> {
+        let entries = committed_entries(store)?;
+        let mut frontier = Frontier::empty();
+        let mut completed = Vec::new();
+        for entry in &entries {
+            frontier.push(rfc9162::leaf_hash(entry), &mut completed);
+        }
+        let state = Self {
+            size: frontier.size(),
+            root: frontier.root(),
+        };
+        state.write(store)?;
+        Ok(state)
     }
 }
 
@@ -314,7 +333,28 @@ impl<S: TileStore> Writer<S> {
 
     /// The log at the tree state. `known` is a manifest of it read before.
     fn load(store: &S, keys: &KeyFn, known: &Manifest, sweep: bool) -> Result<Loaded> {
-        let state = TreeState::read(store)?.unwrap_or_else(TreeState::empty);
+        let state = match TreeState::read(store)? {
+            Some(state) => state,
+            None if lost_log(store)? => {
+                // A checkpoint that already covers entries has its own
+                // refusal, the one quarantine reports. Without one, the
+                // entries are still a log: starting again at 0 would hand
+                // out indexes the log has already given out.
+                if let Some(published) = published_size(store)?.filter(|n| *n > 0) {
+                    return Err(Error::Corrupt {
+                        path: TREE_STATE.to_string(),
+                        reason: format!(
+                            "covers 0 entries, and a checkpoint for {published} is published"
+                        ),
+                    });
+                }
+                return Err(Error::Corrupt {
+                    path: TREE_STATE.to_string(),
+                    reason: "entries or tiles are stored and the tree state is gone".into(),
+                });
+            }
+            None => TreeState::empty(),
+        };
         let (quarantined, torn_dir) = if sweep {
             quarantine(store, state.size)?
         } else {
@@ -632,6 +672,89 @@ impl<S: TileStore> Drop for Turn<'_, S> {
     }
 }
 
+/// Whether the store holds a decodable entry bundle or a hash tile. An
+/// undecodable bundle is a torn tail, not a log that lost its state.
+fn lost_log(store: &impl TileStore) -> Result<bool> {
+    for path in store.list("tile")? {
+        if Tile::parse(&path).is_some() {
+            return Ok(true);
+        }
+        if parse_entries_path(&path).is_some() {
+            if let Some(bytes) = store.get(&path)? {
+                if decode_bundle(&path, &bytes).is_ok_and(|entries| !entries.is_empty()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The entries of the one tree the bundles and the tiles both fold to.
+fn committed_entries(store: &impl TileStore) -> Result<Vec<Vec<u8>>> {
+    let mut full = Vec::new();
+    let mut index = 0u64;
+    loop {
+        let path = entries_path(index, TILE_WIDTH as u16);
+        let Some(bytes) = store.get(&path)? else {
+            break;
+        };
+        let bundle = decode_bundle(&path, &bytes)?;
+        if bundle.len() != TILE_WIDTH as usize {
+            return Err(Error::Corrupt {
+                path,
+                reason: format!("{} entries in a full bundle", bundle.len()),
+            });
+        }
+        full.extend(bundle);
+        index += 1;
+    }
+    let mut widths = Vec::new();
+    for path in store.list("tile/entries")? {
+        if let Some((got, width)) = parse_entries_path(&path) {
+            if got == index && u64::from(width) != TILE_WIDTH {
+                widths.push(width);
+            }
+        }
+    }
+    widths.sort_unstable();
+    widths.dedup();
+    widths.push(0);
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    for width in widths {
+        let mut entries = full.clone();
+        if width > 0 {
+            let path = entries_path(index, width);
+            let Some(bytes) = store.get(&path)? else {
+                continue;
+            };
+            let Ok(bundle) = decode_bundle(&path, &bytes) else {
+                continue;
+            };
+            if bundle.len() != usize::from(width) {
+                continue;
+            }
+            entries.extend(bundle);
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        let mut frontier = Frontier::empty();
+        let mut completed = Vec::new();
+        for entry in &entries {
+            frontier.push(rfc9162::leaf_hash(entry), &mut completed);
+        }
+        if Frontier::load(store, frontier.size()).is_ok_and(|tiles| tiles.root() == frontier.root())
+        {
+            return Ok(entries);
+        }
+    }
+    Err(Error::Corrupt {
+        path: TREE_STATE.to_string(),
+        reason: "entries and tiles do not fold to one tree".into(),
+    })
+}
+
 /// A turn at `store` with `.state/treeState.lock` in place for it, and
 /// whether an earlier turn left that lock, which it does when it ends inside
 /// an append.
@@ -643,19 +766,26 @@ fn take_turn<S: TileStore>(
     let mut attempts = Attempts::over(wait);
     loop {
         let turn = turn_in_time(take(store, attempts.left()), TREE_STATE_LOCK)?;
-        if store.create_new(TREE_STATE_LOCK, turn.lock_text().as_bytes())? {
-            return Ok((turn, false));
-        }
-        if let Some(lock) = store.get(TREE_STATE_LOCK)? {
-            if turn.follows(&lock) {
-                return Ok((turn, true));
+        // Look before creating the lock. Creating it writes a temporary file
+        // even when the lock is already there, and a writer that waits does
+        // that on every attempt.
+        match store.get(TREE_STATE_LOCK)? {
+            Some(lock) if turn.follows(&lock) => return Ok((turn, true)),
+            Some(_) => {
+                drop(turn);
+                if !attempts.pause_jittered() {
+                    return Err(Error::Locked(TREE_STATE_LOCK.to_string()));
+                }
             }
-        }
-        // A writer that holds the log for good has the lock. The turn is no
-        // use until it goes, and its changes may need the store meanwhile.
-        drop(turn);
-        if !attempts.pause() {
-            return Err(Error::Locked(TREE_STATE_LOCK.to_string()));
+            None => {
+                if store.create_new(TREE_STATE_LOCK, turn.lock_text().as_bytes())? {
+                    return Ok((turn, false));
+                }
+                drop(turn);
+                if !attempts.pause_jittered() {
+                    return Err(Error::Locked(TREE_STATE_LOCK.to_string()));
+                }
+            }
         }
     }
 }
