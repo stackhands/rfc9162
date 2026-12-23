@@ -134,6 +134,9 @@ struct Inner {
     dead: bool,
     /// Parent directory fsync is still owed after a compaction rename.
     dir_sync: bool,
+    /// A record this handle wrote may be cut short, or whole and not synced:
+    /// its write or its sync failed. See [`settle`].
+    torn: bool,
     /// What a turn at this handle holds. Changes meanwhile are part of the
     /// turn and take no lock of their own.
     turn: Option<ChangeLock>,
@@ -376,6 +379,7 @@ impl PackStore {
             live_bytes,
             dead: false,
             dir_sync,
+            torn: false,
             turn,
         };
         Ok(Compacted {
@@ -428,16 +432,18 @@ impl PackStore {
 
     /// For a shared writer, takes the lock, reads what other writers appended
     /// and drops a torn tail a crashed writer left; the change follows while
-    /// the returned lock is held. Nothing for an exclusive writer, or during
-    /// a turn, which began with the same steps.
+    /// the returned lock is held. An exclusive writer, and one in a turn,
+    /// which began with the same steps, has only a change of its own that
+    /// failed to settle.
     fn begin(&self, inner: &mut Inner) -> io::Result<Option<ChangeLock>> {
         self.retry_dir(inner);
-        let Some(wait) = self.shared else {
-            return Ok(None);
+        let wait = match self.shared {
+            Some(wait) if inner.turn.is_none() => wait,
+            _ => {
+                settle(inner)?;
+                return Ok(None);
+            }
         };
-        if inner.turn.is_some() {
-            return Ok(None);
-        }
         let lock = acquire(&self.path, wait)?;
         self.follow(inner, &lock)?;
         Ok(Some(lock))
@@ -461,12 +467,10 @@ impl PackStore {
         } else if meta.len() > inner.valid_len {
             scan(inner)?;
         }
-        let len = inner.file.metadata()?.len();
-        if len > inner.valid_len {
-            inner.file.set_len(inner.valid_len)?;
-            inner.file.sync_all()?;
+        if inner.file.metadata()?.len() > inner.valid_len {
+            inner.torn = true;
         }
-        Ok(())
+        settle(inner)
     }
 
     /// Reads the file the path names now in place of the one that is open.
@@ -512,7 +516,11 @@ impl PackStore {
     /// compaction replaced the file. An exclusive writer's view is its own.
     fn refresh(&self, inner: &mut Inner) -> io::Result<()> {
         self.retry_dir(inner);
-        if self.writer && self.shared.is_none() {
+        let alone = self.writer && self.shared.is_none();
+        if alone || inner.turn.is_some() {
+            settle(inner)?;
+        }
+        if alone {
             return Ok(());
         }
         let meta = fs::metadata(&self.path)?;
@@ -548,9 +556,11 @@ impl PackStore {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stored body over 4 GiB"))?;
         let record = encode_stored(kind, codec, path, &stored, raw)?;
         let at = inner.valid_len;
+        inner.torn = true;
         inner.file.seek(SeekFrom::Start(at))?;
         inner.file.write_all(&record)?;
         inner.file.sync_data()?;
+        inner.torn = false;
         inner.valid_len = at + record.len() as u64;
         Ok(Slot {
             start: at,
@@ -562,6 +572,25 @@ impl PackStore {
     }
 }
 
+/// After a record whose write or sync failed, takes the record in when it is
+/// whole and cuts it off when it is not, and syncs the file. A record
+/// appended over the head of a longer one that was cut short would leave the
+/// rest of that one behind it, where nothing can be read as a record.
+fn settle(inner: &mut Inner) -> io::Result<()> {
+    if !inner.torn {
+        return Ok(());
+    }
+    scan(inner)?;
+    if inner.file.metadata()?.len() > inner.valid_len {
+        inner.file.set_len(inner.valid_len)?;
+    }
+    inner.file.sync_all()?;
+    inner.torn = false;
+    Ok(())
+}
+
+/// Whether the path names another file than `file`. One that a network file
+/// system has no more is one that another machine replaced.
 fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
     let fd = match file.metadata() {
         Err(e) if e.kind() == io::ErrorKind::StaleNetworkFileHandle => return Ok(true),
@@ -599,6 +628,7 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         live_bytes: PACK_MAGIC.len() as u64 + index_len(0, 0),
         dead: false,
         dir_sync: false,
+        torn: false,
         turn: None,
     };
     let _ = see_others(&inner.file);
@@ -1684,6 +1714,7 @@ mod tests {
             live_bytes: 0,
             dead: false,
             dir_sync: false,
+            torn: false,
             turn: None,
         };
         let len = file.seek(SeekFrom::End(0)).unwrap();

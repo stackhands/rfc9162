@@ -165,6 +165,7 @@ fn child() {
                 Some(marker),
             );
         }
+        ["overrun", how, dir] => overrun(how, Path::new(dir)),
         ref other => panic!("no role {other:?}"),
     }
 }
@@ -174,7 +175,21 @@ struct Process(Child);
 
 impl Process {
     fn start(role: &[&str]) -> Self {
-        let child = Command::new(std::env::current_exe().unwrap())
+        Self::run(Command::new(std::env::current_exe().unwrap()), role)
+    }
+
+    /// One whose files hold half a MiB, or one, by how its shell counts. What
+    /// is written past that fails, as on a disk that is full.
+    fn start_with_little_room(role: &[&str]) -> Self {
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-c", "trap '' XFSZ; ulimit -f 1024; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap());
+        Self::run(shell, role)
+    }
+
+    fn run(mut command: Command, role: &[&str]) -> Self {
+        let child = command
             .args(["--exact", "child", "--nocapture", "--test-threads=1"])
             .env(ROLE, role.join("\t"))
             .stdout(Stdio::null())
@@ -496,6 +511,49 @@ fn a_pack_cut_anywhere_in_an_append_goes_on_whole() {
         (sizes.first(), sizes.last()),
         (Some(&BASE), Some(&(BASE + BATCH)))
     );
+}
+
+/// Two MiB that DEFLATE does not shrink.
+fn long() -> Vec<u8> {
+    let hashes = (0..65_536u32).map(|n| Sha256::digest(n.to_be_bytes()));
+    hashes.flatten().collect()
+}
+
+/// Changes a pack that has no room for one of the records, which is cut short
+/// each time, with small records after it.
+fn overrun(how: &str, dir: &Path) {
+    let pack = dir.join("pack");
+    let store = match how {
+        "alone" => PackStore::open(&pack).unwrap(),
+        _ => PackStore::open_shared(&pack).unwrap(),
+    };
+    let turn = (how == "in a turn").then(|| store.turn(WAIT).unwrap());
+    let long = long();
+    for n in 0..3 {
+        let before = store.len().unwrap();
+        let refused = store.put("long", &long).unwrap_err();
+        let cut = store.len().unwrap() - before;
+        // More than a scan looks through for the next record.
+        assert!(cut > 128 << 10, "{refused}: {cut} bytes are there");
+        store.put(&format!("small/{n}"), b"small").unwrap();
+        assert_eq!(store.get("small/0").unwrap().unwrap(), b"small");
+        assert_eq!(store.get("long").unwrap(), None);
+    }
+    drop(turn);
+}
+
+#[test]
+fn a_record_that_is_cut_short_spoils_none_after_it() {
+    for how in ["alone", "in a turn", "in turns"] {
+        let dir = tempfile::tempdir().unwrap();
+        let role = ["overrun", how, dir.path().to_str().unwrap()];
+        assert!(Process::start_with_little_room(&role).wait().success());
+        let pack = dir.path().join("pack");
+        for opened in [PackStore::open_read(&pack), PackStore::open(&pack)] {
+            let small = opened.unwrap().list("").unwrap();
+            assert_eq!(small, ["small/0", "small/1", "small/2"], "{how}");
+        }
+    }
 }
 
 /// Writers wait while another one is in the middle of an append, and go on
