@@ -15,6 +15,10 @@ cargo test --locked --workspace
 cargo publish --dry-run -p rfc9162
 #+end_src
 
+=pixi run formal= checks the Merkle tree hash and the proofs with Lean 4, and the append and checkpoint order with a Temporal Logic of Actions model.
+It needs =lean= and =java= on =PATH= and =TLA2TOOLS= naming =tla2tools.jar=.
+=formal/COVERAGE.md= says what each check covers.
+
 ** Changelog fragments
 
 Do not edit =CHANGELOG.md= directly in a pull request.

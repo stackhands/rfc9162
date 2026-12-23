@@ -25,5 +25,8 @@ docbld = { depends-on = ["exporttest", "doccheck"] }
 linkcheck = { cmd = "lychee --config lychee.toml --no-progress 'docs/build/html/**/*.html'" }
 docdel = { cmd = "rm -rf docs/build && git clean -fdX docs/source" }
 
+[tasks]
+formal = { cmd = "bash formal/check.sh" }
+
 [environments]
 docs = { features = ["docs"], no-default-feature = true }

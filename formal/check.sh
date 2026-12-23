@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(cd "$(dirname "$0")" && pwd)"
+version="$(lean --version)"
+printf '%s\n' "$version"
+case "$version" in
+  *"version 4.34.1,"*) ;;
+  *) echo "lean --version did not report Lean version 4.34.1" >&2; exit 1 ;;
+esac
+lean_ok() {
+  lean "$1"
+}
+lean_broken() {
+  local out status
+  set +e
+  out="$(lean "$1" 2>&1)"
+  status=$?
+  set -e
+  printf '%s\n' "$out"
+  if [ "$status" -eq 0 ]; then
+    echo "broken Lean file $1 was accepted" >&2
+    return 1
+  fi
+  case "$out" in
+    *"is false"*) ;;
+    *) echo "broken Lean file $1 did not report is false" >&2; return 1 ;;
+  esac
+}
+lean_ok Merkle.lean
+lean_broken broken/LeafNode.lean
+lean_broken broken/SplitHalf.lean
+lean_broken broken/InclusionSides.lean
+lean_broken broken/InclusionLeftover.lean
+lean_broken broken/ConsistencyRewrite.lean
+lean_broken broken/ConsistencySeed.lean
+if [ -e StorePath.lean ] || [ -e StorePath.tla ]; then
+  lean_ok StorePath.lean
+  lean_broken StorePath-broken.lean
+fi
+cd ..
+jar="${TLA2TOOLS:-tla2tools.jar}"
+mkdir -p .formal-tlc
+tlc_ok() {
+  local out status spec
+  spec="${3:-AppendCheckpoint.tla}"
+  set +e
+  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$2" -config "formal/$1" "formal/$spec" 2>&1)"
+  status=$?
+  set -e
+  printf '%s\n' "$out"
+  if [ "$status" -ne 0 ]; then
+    echo "Temporal Logic of Actions check $1 failed" >&2
+    return 1
+  fi
+  case "$out" in
+    *"Model checking completed. No error has been found."*) ;;
+    *) echo "Temporal Logic of Actions check $1 did not finish" >&2; return 1 ;;
+  esac
+}
+tlc_broken() {
+  local out status spec
+  spec="${4:-AppendCheckpoint.tla}"
+  set +e
+  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$3" -config "formal/$1" "formal/$spec" 2>&1)"
+  status=$?
+  set -e
+  printf '%s\n' "$out"
+  if [ "$status" -eq 0 ]; then
+    echo "broken Temporal Logic of Actions config $1 was accepted" >&2
+    return 1
+  fi
+  case "$out" in
+    *"Invariant $2 is violated."*) ;;
+    *) echo "broken Temporal Logic of Actions config $1 did not report Invariant $2 is violated." >&2; return 1 ;;
+  esac
+}
+tlc_ok AppendCheckpoint.cfg AppendCheckpoint
+tlc_broken AppendCheckpoint-broken-state.cfg StateCovered AppendCheckpoint-broken-state
+tlc_broken AppendCheckpoint-broken-checkpoint.cfg CheckpointExtends AppendCheckpoint-broken-checkpoint
+tlc_broken AppendCheckpoint-broken-shrink.cfg CheckpointMonotone AppendCheckpoint-broken-shrink
+tlc_broken AppendCheckpoint-broken-torn.cfg TornIsolated AppendCheckpoint-broken-torn
+tlc_broken AppendCheckpoint-broken-cleanup.cfg CleanupKeeps AppendCheckpoint-broken-cleanup
+tlc_broken AppendCheckpoint-broken-index.cfg StateCovered AppendCheckpoint-broken-index
+if [ -e formal/StorePath.lean ] || [ -e formal/StorePath.tla ]; then
+  tlc_ok StorePath.cfg StorePath StorePath.tla
+  tlc_broken StorePath-broken.cfg SymlinkIsNotRead StorePath-broken StorePath.tla
+fi

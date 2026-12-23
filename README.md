@@ -52,6 +52,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+`pixi run formal` checks the Merkle tree hash and the proofs with Lean 4, and the append and checkpoint order with a Temporal Logic of Actions model. It needs `lean` and `java` on `PATH` and `TLA2TOOLS` naming `tla2tools.jar`; [`formal/COVERAGE.md`](formal/COVERAGE.md) says what each check covers.
+
 `CONTRIBUTING.md` has the changelog fragments, the version pin and the release steps. The crates were split out of [deedar](https://github.com/leidarljos/deedar). MIT.
 
 Copyright (c) rfc9162 developers

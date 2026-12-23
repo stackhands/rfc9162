@@ -1,0 +1,61 @@
+# Formal coverage
+
+The sync commit is rfc9162 develop 19f24bb65481dc8fc359305a567cd10b58ba59ac.
+
+`formal/Merkle.lean` covers `leaf_hash`, `node_hash`, `root`, `inclusion_proof`, `verify_inclusion`, `consistency_proof` and `verify_consistency` in `crates/rfc9162/src/lib.rs`.
+A hash is a free term, so equal terms stand for equal SHA-256 inputs.
+The Lean 4 checks cover trees of at most 8 leaves.
+`leaf_is_not_node` says a leaf hash is never an interior node hash.
+`five_root_splits_at_four` says a five-leaf root splits at four.
+`inclusion_complete_through_eight` says every leaf of a tree of 1 to 8 leaves has an inclusion path that `verify_inclusion` accepts.
+`inclusion_leftover_refused` says an inclusion path with one extra node is refused.
+`consistency_complete_through_eight` says every prefix of a tree of 1 to 8 leaves has a consistency path that `verify_consistency` accepts.
+`consistency_rewrite_refused` says a rewritten old root is refused.
+`consistency_power_seed` says a power-of-two old size is checked from the old root.
+
+Each file in `formal/broken/` mutates one definition and keeps the theorems.
+`formal/broken/LeafNode.lean` drops the interior-node domain, and `leaf_is_not_node` fails.
+`formal/broken/SplitHalf.lean` splits a tree in half, and `five_root_splits_at_four` fails.
+`formal/broken/InclusionSides.lean` drops the carried hash from the left-hand join, and `inclusion_complete_through_eight` fails.
+`formal/broken/InclusionLeftover.lean` ignores a leftover inclusion node, and `inclusion_leftover_refused` fails.
+`formal/broken/ConsistencyRewrite.lean` ignores the recomputed old root, and `consistency_rewrite_refused` fails.
+`formal/broken/ConsistencySeed.lean` takes the seed from the path when the old size is a power of two, and `consistency_power_seed` fails.
+Lean 4 must reject each broken file with the output "is false".
+
+Lean 4 leaves the order of steps to the Temporal Logic of Actions model.
+`formal/AppendCheckpoint.tla` covers `Writer::append_batch`, `Writer::write_batch`, `Writer::checkpoint` and `Writer::open` in `crates/rfc9162-tiles/src/log.rs`.
+The model covers a log of at most 3 entries.
+Each entry is 1 or 2.
+A bundle seals at 2 entries in the model, and `TILE_WIDTH` is 256 in `crates/rfc9162-tiles/src/layout.rs`.
+`append_batch` writes an index row only when a bundle seals, so a partial tail has no index row.
+A crash keeps the in-flight entry until open.
+Open leaves the index as the sealed prefix of the tree state.
+`StateCovered` says the durable tree state is a prefix of the bundles and of the tiles.
+`StateCovered` says the sealed prefix of the tree state is a prefix of the index.
+`StateCovered` says the index is a prefix of the sealed prefix of the bundles.
+`CheckpointExtends` says a published checkpoint is a prefix of the durable tree.
+`CheckpointMonotone` says a published checkpoint stays at least as long as its published floor.
+`TornIsolated` says an idle writer has bundles, tiles and memory equal to the tree state.
+`TornIsolated` says the idle index equals the sealed prefix of the tree state.
+`CleanupKeeps` says a cleanup failure leaves the append reported as a success.
+The model is one writer from `Writer::open`.
+`Writer::open_shared` appends through the same `Writer::write_batch` order.
+`Writer::hold` repairs the log after a failed append.
+The model records that repair as `Crash` and then `Reopen`.
+
+`formal/AppendCheckpoint.cfg` is the accepted configuration.
+`formal/AppendCheckpoint-broken-state.cfg` writes the tree state before the bundles, and `StateCovered` fails.
+`formal/AppendCheckpoint-broken-index.cfg` writes an index row on every append, and `StateCovered` fails.
+`formal/AppendCheckpoint-broken-checkpoint.cfg` publishes a checkpoint outside the durable prefix, and `CheckpointExtends` fails.
+`formal/AppendCheckpoint-broken-shrink.cfg` publishes a checkpoint and then shortens it, and `CheckpointMonotone` fails.
+`formal/AppendCheckpoint-broken-torn.cfg` keeps bundles, tiles and index past the tree state on open, and `TornIsolated` fails.
+`formal/AppendCheckpoint-broken-cleanup.cfg` reports a cleanup failure as a refused append, and `CleanupKeeps` fails.
+Each broken configuration must report the named invariant as violated.
+
+`pixi run formal` runs `formal/check.sh`, which runs the Lean 4 checks and the Temporal Logic of Actions checks.
+`lean` and `java` come from `PATH`.
+`TLA2TOOLS` names `tla2tools.jar`.
+One `lean --version` in `formal/` finishes before the other Lean 4 checks and must report version 4.34.1.
+This page is the Merkle log section.
+A `PosixStore` section for `crates/rfc9162-tiles/src/store.rs` can follow it.
+`formal/check.sh` runs the PosixStore checks when `formal/StorePath.lean` or `formal/StorePath.tla` is present.
