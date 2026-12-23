@@ -716,6 +716,26 @@ fn a_held_log_takes_several_changes_and_lets_nobody_between_them() {
     assert_eq!(checked(store), want);
 }
 
+/// A compaction puts a new file in the place of the pack. The turn it is part
+/// of goes on with that one.
+#[test]
+fn a_turn_at_a_pack_outlasts_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || PackStore::open_shared(dir.path().join("pack")).unwrap();
+    let (one, other) = (open(), open());
+    let turn = one.turn(SHORT).unwrap();
+    one.put("a", b"first").unwrap();
+    one.put("a", b"second").unwrap();
+    one.compact().unwrap();
+    one.put("b", b"third").unwrap();
+    let refused = other.turn(SHORT).err().map(|e| e.kind());
+    assert_eq!(refused, Some(io::ErrorKind::WouldBlock));
+    drop(turn);
+    let _turn = other.turn(SHORT).unwrap();
+    let read = ["a", "b"].map(|path| other.get(path).unwrap());
+    assert_eq!(read, [&b"second"[..], b"third"].map(|b| Some(b.to_vec())));
+}
+
 #[test]
 fn an_exclusive_writer_and_shared_ones_keep_each_other_out() {
     for kind in [Kind::Directory, Kind::Pack] {
