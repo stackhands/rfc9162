@@ -1,5 +1,7 @@
 [workspace]
-resolver = "2"
+# 3 keeps `cargo update` from locking a version that needs a newer compiler than
+# rust-version below.
+resolver = "3"
 members = [
     "crates/rfc9162",
     "crates/rfc9162-tiles",
