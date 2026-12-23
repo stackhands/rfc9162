@@ -240,10 +240,7 @@ impl FileTurn {
                 Ok(()) => {}
                 Err(Errno::WOULDBLOCK) => return Ok(None),
                 Err(Errno::INTR) => continue,
-                Err(e)
-                    if [Errno::NOLCK, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
-                        .contains(&e) =>
-                {
+                Err(e) if no_locks(e) => {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         format!("no kernel lock on {}: {e}", path.display()),
@@ -338,6 +335,62 @@ fn open_turn(path: &Path) -> io::Result<File> {
                 e
             }
         })
+}
+
+/// Whether a lock failed because the file system has none of its kind.
+#[cfg(all(unix, not(target_os = "solaris")))]
+fn no_locks(e: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+
+    [Errno::NOLCK, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e)
+}
+
+/// Makes this machine ask for `file` anew where it answers from memory. A
+/// network file system keeps the length and the pages of a file for a while,
+/// also while another machine appends to it, and a lock on the file is what
+/// ends that. An error leaves open whether what is read next is current.
+///
+/// The lock is one of `fcntl`, which somebody who may only read the file can
+/// share and not keep to himself, or one of `flock` where there is no other.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "emscripten",
+        target_os = "fuchsia",
+        target_os = "redox",
+        target_os = "solaris"
+    ))
+))]
+pub(crate) fn see_others(file: &File) -> io::Result<()> {
+    use rustix::fs::{fcntl_lock, flock, FlockOperation};
+    use rustix::io::{Errno, Result};
+
+    fn through<'a>(file: &'a File, lock: fn(&'a File, FlockOperation) -> Result<()>) -> Result<()> {
+        loop {
+            match lock(file, FlockOperation::NonBlockingLockShared) {
+                Ok(()) => return lock(file, FlockOperation::Unlock),
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    match through(file, fcntl_lock) {
+        Err(e) if no_locks(e) => Ok(through(file, flock)?),
+        done => Ok(done?),
+    }
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "emscripten",
+        target_os = "fuchsia",
+        target_os = "redox",
+        target_os = "solaris"
+    ))
+)))]
+pub(crate) fn see_others(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Names the running kernel: the id Linux draws at every boot, and the

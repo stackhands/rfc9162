@@ -47,7 +47,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::store::TileStore;
-use crate::turn::{beside, busy, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD};
+use crate::turn::{
+    beside, busy, see_others, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -159,7 +161,7 @@ struct ChangeLock {
     /// Nothing at a handle that holds `<pack>.lock` for good.
     _lock: Option<LockFile>,
     /// Nothing where there is no kernel lock.
-    _turn: Option<FileTurn>,
+    turn: Option<FileTurn>,
 }
 
 /// `<pack>.lock` with the file that was made to be it. Drop unlinks it only
@@ -437,19 +439,41 @@ impl PackStore {
             return Ok(None);
         }
         let lock = acquire(&self.path, wait)?;
-        self.follow(inner)?;
+        self.follow(inner, &lock)?;
         Ok(Some(lock))
     }
 
-    /// Reads what other writers appended and drops a torn tail, with the lock
-    /// held.
-    fn follow(&self, inner: &mut Inner) -> io::Result<()> {
-        self.refresh(inner)?;
+    /// Reads what other writers appended and drops a torn tail, while `lock`
+    /// is held. The path is opened for that, since a network file system may
+    /// otherwise answer for the file it named before another machine
+    /// compacted the pack.
+    fn follow(&self, inner: &mut Inner, lock: &ChangeLock) -> io::Result<()> {
+        let now = File::open(&self.path)?;
+        let seen = see_others(&now);
+        if lock.turn.is_some() {
+            // Appending to less than what the others appended would overwrite
+            // it, so a writer has to know that it sees all of it.
+            seen?;
+        }
+        let meta = now.metadata()?;
+        if file_replaced(&meta, &inner.file)? {
+            self.reload(inner)?;
+        } else if meta.len() > inner.valid_len {
+            scan(inner)?;
+        }
         let len = inner.file.metadata()?.len();
         if len > inner.valid_len {
             inner.file.set_len(inner.valid_len)?;
             inner.file.sync_all()?;
         }
+        Ok(())
+    }
+
+    /// Reads the file the path names now in place of the one that is open.
+    fn reload(&self, inner: &mut Inner) -> io::Result<()> {
+        let fresh = load(&self.path, self.writer)?;
+        let turn = inner.turn.take();
+        *inner = Inner { turn, ..fresh };
         Ok(())
     }
 
@@ -474,9 +498,9 @@ impl PackStore {
         };
         let held = ChangeLock {
             _lock: held,
-            _turn: Some(turn),
+            turn: Some(turn),
         };
-        self.follow(&mut inner)?;
+        self.follow(&mut inner, &held)?;
         inner.turn = Some(held);
         Ok(Some(StoreTurn::new(
             order,
@@ -493,12 +517,13 @@ impl PackStore {
         }
         let meta = fs::metadata(&self.path)?;
         if file_replaced(&meta, &inner.file)? {
-            let fresh = load(&self.path, self.writer)?;
-            let turn = inner.turn.take();
-            *inner = Inner { turn, ..fresh };
-            return Ok(());
+            return self.reload(inner);
         }
         if meta.len() > inner.valid_len {
+            // Pages from before these records would make one of them look
+            // damaged, and the scan would pass over it. Without the lock the
+            // scan reads what there is, as on a local file system.
+            let _ = see_others(&inner.file);
             scan(inner)?;
         }
         Ok(())
@@ -538,7 +563,10 @@ impl PackStore {
 }
 
 fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
-    let fd = file.metadata()?;
+    let fd = match file.metadata() {
+        Err(e) if e.kind() == io::ErrorKind::StaleNetworkFileHandle => return Ok(true),
+        fd => fd?,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -573,6 +601,7 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         dir_sync: false,
         turn: None,
     };
+    let _ = see_others(&inner.file);
     let len = inner.file.metadata()?.len();
     if len == 0 {
         if !writer {
@@ -817,14 +846,14 @@ fn try_acquire(pack: &Path) -> io::Result<Option<ChangeLock>> {
             let path = lock_path(pack);
             return Ok(new_lock(&path, &lock_token())?.map(|file| ChangeLock {
                 _lock: Some(LockFile { path, file }),
-                _turn: None,
+                turn: None,
             }));
         }
         Err(e) => return Err(e),
     };
     Ok(lock_in_turn(pack, &turn)?.map(|lock| ChangeLock {
         _lock: Some(lock),
-        _turn: Some(turn),
+        turn: Some(turn),
     }))
 }
 
@@ -1783,6 +1812,24 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .collect();
         assert_eq!(left, [turn], "nothing but the file of the turn stays");
+    }
+
+    /// A descriptor that only reads is enough for a kernel lock that nobody
+    /// shares.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn somebody_who_locks_a_pack_he_only_reads_keeps_no_writer_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let store = PackStore::open_shared_waiting(&pack, Duration::ZERO).unwrap();
+        let reads = File::open(&pack).unwrap();
+        rustix::fs::flock(&reads, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        store.put("a", b"1").unwrap();
+        let turn = store.turn(Duration::ZERO).unwrap();
+        store.put("b", b"2").unwrap();
+        drop(turn);
+        let reader = PackStore::open_read(&pack).unwrap();
+        assert_eq!(reader.list("").unwrap(), ["a", "b"]);
     }
 
     #[test]
