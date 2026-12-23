@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::store::TileStore;
+use crate::store::{PosixStore, TileStore};
 
 static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -759,7 +759,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    File::open(parent)?.sync_all()
+    PosixStore::sync_dir(parent)
 }
 
 fn release_lock(file: &File, path: &Path) {
