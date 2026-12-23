@@ -235,12 +235,7 @@ impl FileTurn {
         use rustix::io::Errno;
 
         loop {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let file = open_turn(path)?;
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => {}
                 Err(Errno::WOULDBLOCK) => return Ok(None),
@@ -306,6 +301,36 @@ impl From<FileTurn> for StoreTurn {
     fn from(turn: FileTurn) -> Self {
         Self::new(turn.order.clone(), turn)
     }
+}
+
+/// The file a turn locks. Any descriptor on a file can lock it, so the file
+/// is opened for writing and gives nobody else leave to read it: who may only
+/// read the log cannot keep its writers out. A link in its place would have
+/// the file made, or locked, wherever the link points, and is refused.
+#[cfg(all(unix, not(target_os = "solaris")))]
+fn open_turn(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use rustix::fs::OFlags;
+    use rustix::io::Errno;
+
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o622)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is a symbolic link", path.display()),
+                )
+            } else {
+                e
+            }
+        })
 }
 
 /// Names the running kernel: the id Linux draws at every boot, and the
@@ -445,5 +470,41 @@ mod tests {
         // so the lock it left must not read as left over.
         let second = FileTurn::try_take(&path).unwrap().unwrap();
         assert!(!second.follows(first.lock_text().as_bytes()));
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_link_in_the_place_of_a_turn_is_refused_and_nothing_happens_where_it_points() {
+        for there in [Some(b"somebody's".to_vec()), None] {
+            for name in ["turn", "turn.next"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (link, target) = (dir.path().join(name), dir.path().join("target"));
+                if let Some(bytes) = &there {
+                    std::fs::write(&target, bytes).unwrap();
+                }
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let take = || FileTurn::take(&dir.path().join("turn"), Duration::ZERO);
+                let refused = take().err().unwrap();
+                assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+                assert_eq!(std::fs::read(&target).ok(), there, "{name}");
+                std::fs::remove_file(&link).unwrap();
+                assert!(take().is_ok(), "{name}");
+            }
+        }
+    }
+
+    /// Whoever can open the file can lock it, and so keep the writers out.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_file_gives_those_who_only_read_nothing_to_open() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        drop(FileTurn::take(&path, Duration::ZERO).unwrap());
+        for made in [path.clone(), beside(&path, ".next")] {
+            let mode = std::fs::metadata(&made).unwrap().mode();
+            assert_eq!(mode & 0o044, 0, "{}: {mode:o}", made.display());
+        }
     }
 }
