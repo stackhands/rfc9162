@@ -4,12 +4,12 @@
 //! the tree is the RFC 9162 tree over the entries.
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -949,4 +949,77 @@ fn writers_that_take_turns_give_the_proofs_of_the_rfc_example() {
     assert_eq!(consistency(3), [c, dd, g, l]);
     assert_eq!(consistency(4), [l]);
     assert_eq!(consistency(6), [i, j, k]);
+}
+
+/// Counts `create_new`, which is what writes a temporary file and then
+/// deletes it when the path is already there.
+struct Counted {
+    inner: PosixStore,
+    created: Arc<AtomicUsize>,
+}
+
+impl TileStore for Counted {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.put(path, bytes)
+    }
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.created.fetch_add(1, Ordering::SeqCst);
+        self.inner.create_new(path, bytes)
+    }
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.inner.delete(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+impl SharedStore for Counted {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        self.inner.turn(wait)
+    }
+}
+
+#[test]
+fn a_writer_that_waits_two_seconds_creates_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Writer::open(PosixStore::open(dir.path()).unwrap(), no_keys()).unwrap();
+    let created = Arc::new(AtomicUsize::new(0));
+    let waiter = Counted {
+        inner: PosixStore::open(dir.path()).unwrap(),
+        created: Arc::clone(&created),
+    };
+    let tmp = dir.path().join(".tmp");
+    let names = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = std::thread::spawn({
+        let (tmp, names, stop) = (tmp.clone(), Arc::clone(&names), Arc::clone(&stop));
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(rd) = fs::read_dir(&tmp) {
+                    for entry in rd.flatten() {
+                        names.lock().unwrap().insert(entry.file_name());
+                    }
+                }
+            }
+        }
+    });
+    let err = match Writer::open_shared(waiter, no_keys(), Duration::from_secs(2)) {
+        Ok(_) => panic!("the waiting writer took the log"),
+        Err(err) => err,
+    };
+    stop.store(true, Ordering::Relaxed);
+    watch.join().unwrap();
+    drop(held);
+    assert!(matches!(err, Error::Locked(_)), "{err:?}");
+    let seen = names.lock().unwrap().len();
+    let calls = created.load(Ordering::SeqCst);
+    assert_eq!(seen, 0, "temporary files seen while waiting");
+    assert_eq!(calls, 0, "create_new calls while waiting");
 }

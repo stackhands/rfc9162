@@ -3,12 +3,7 @@
 //! on after a store that failed.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::fs;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
@@ -686,77 +681,4 @@ fn a_tail_that_is_nowhere_is_an_error_with_a_tree_state_and_without() {
             store.delete(TREE_STATE).unwrap();
         }
     }
-}
-
-/// Counts `create_new`, which is what writes a temporary file and then
-/// deletes it when the path is already there.
-struct Counted {
-    inner: PosixStore,
-    created: Arc<AtomicUsize>,
-}
-
-impl TileStore for Counted {
-    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get(path)
-    }
-    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.inner.put(path, bytes)
-    }
-    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
-        self.created.fetch_add(1, Ordering::SeqCst);
-        self.inner.create_new(path, bytes)
-    }
-    fn delete(&self, path: &str) -> io::Result<bool> {
-        self.inner.delete(path)
-    }
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
-        self.inner.list(prefix)
-    }
-}
-
-impl SharedStore for Counted {
-    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
-        self.inner.turn(wait)
-    }
-}
-
-#[test]
-fn a_writer_that_waits_two_seconds_creates_no_temporary_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let held = Writer::open(PosixStore::open(dir.path()).unwrap(), no_keys()).unwrap();
-    let created = Arc::new(AtomicUsize::new(0));
-    let waiter = Counted {
-        inner: PosixStore::open(dir.path()).unwrap(),
-        created: Arc::clone(&created),
-    };
-    let tmp = dir.path().join(".tmp");
-    let names = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let watch = thread::spawn({
-        let (tmp, names, stop) = (tmp.clone(), Arc::clone(&names), Arc::clone(&stop));
-        move || {
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok(rd) = fs::read_dir(&tmp) {
-                    for entry in rd.flatten() {
-                        names.lock().unwrap().insert(entry.file_name());
-                    }
-                }
-            }
-        }
-    });
-    let err = match Writer::open_shared(waiter, no_keys(), Duration::from_secs(2)) {
-        Ok(_) => panic!("the waiting writer took the log"),
-        Err(err) => err,
-    };
-    stop.store(true, Ordering::Relaxed);
-    watch.join().unwrap();
-    drop(held);
-    assert!(matches!(err, Error::Locked(_)), "{err:?}");
-    let seen = names.lock().unwrap().len();
-    let calls = created.load(Ordering::SeqCst);
-    assert_eq!(seen, 0, "temporary files seen while waiting");
-    assert_eq!(calls, 0, "create_new calls while waiting");
 }
