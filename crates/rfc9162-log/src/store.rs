@@ -1197,17 +1197,16 @@ impl<S: TileStore> Store<S> {
     /// to [`release`](Self::release) or drop, after catching up with the
     /// other writers. What the store answers meanwhile is the log of every
     /// writer, and a checkpoint signed through [`writer`](Self::writer)
-    /// covers it. Nothing to do for a store that holds the log already, as
-    /// one from [`open`](Self::open) always does.
+    /// covers it. A store that holds the log already, as one from
+    /// [`open`](Self::open) always does, catches up with a change of its own
+    /// that failed, which can be in the log or not ([`Writer::hold`]).
     pub fn hold(&mut self) -> Result<(), Error> {
-        if self.held() {
-            return Ok(());
-        }
-        let held = self.hold_writers().and_then(|()| self.follow_live());
-        if held.is_err() {
+        let held = self.held();
+        let caught_up = self.hold_writers().and_then(|()| self.follow_live());
+        if caught_up.is_err() && !held {
             self.release();
         }
-        held
+        caught_up
     }
 
     fn hold_writers(&mut self) -> Result<(), Error> {

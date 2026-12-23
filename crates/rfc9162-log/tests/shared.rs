@@ -2,7 +2,7 @@
 //! some of them killed, and in processes that end at any change of a seal or
 //! of a compaction. Every append that returned is found at the index it
 //! returned, and the lookups prove what a scan of the entries gives, whatever
-//! became of the writers.
+//! became of the writers. A writer whose store failed can try again.
 #![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -492,6 +492,144 @@ fn a_death_at_any_change_of_a_seal_or_a_compaction_leaves_a_whole_store() {
         // As the changes go on: nothing yet, the entry, the run, the merger.
         assert_eq!(states, [(9, 2), (10, 2), (10, 3), (10, 1)], "{place:?}");
     });
+}
+
+/// A store that fails the change at which `left` runs out: it does not make
+/// it, or makes it and says that it failed.
+struct Fails {
+    store: AnyStore,
+    left: Arc<AtomicI64>,
+    made: bool,
+}
+
+impl Fails {
+    fn change<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        match self.left.fetch_sub(1, Ordering::SeqCst) {
+            0 if self.made => change().and(Err(io::Error::other("made"))),
+            0 => Err(io::Error::other("not made")),
+            _ => change(),
+        }
+    }
+}
+
+impl TileStore for Fails {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.store.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.change(|| self.store.put(path, bytes))
+    }
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.change(|| self.store.create_new(path, bytes))
+    }
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.change(|| self.store.delete(path))
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.change(|| self.store.rename(from, to))
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.store.list(prefix)
+    }
+}
+
+impl SharedStore for Fails {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        self.store.turn(wait)
+    }
+}
+
+/// `change` once more when it failed. It may have gone through all the same,
+/// and then there is nothing left to do for it.
+fn retried<T>(mut change: impl FnMut() -> Result<T, Error>, nothing_left: &str, what: &str) {
+    if change().is_err() {
+        match change() {
+            Ok(_) => {}
+            Err(Error::Tree(why)) if why == nothing_left => {}
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+}
+
+/// Appends an entry, seals and compacts, trying again after change `at` failed.
+/// Says whether there was such a change.
+fn fails_once(logs: usize, has: &str, made: bool, at: i64) -> bool {
+    let what = format!("{logs} logs, {has}, change {at} made: {made}");
+    let memory: Vec<AnyStore> = (0..logs)
+        .map(|_| -> AnyStore { Arc::new(MemoryStore::new()) })
+        .collect();
+    let left = Arc::new(AtomicI64::new(i64::MAX));
+    let fails = |store: &AnyStore| -> AnyStore {
+        Arc::new(Fails {
+            store: store.clone(),
+            left: Arc::clone(&left),
+            made,
+        })
+    };
+    let failing: Vec<AnyStore> = memory.iter().map(fails).collect();
+    let mut store = match has {
+        "alone" => open_alone(&failing),
+        _ => open(&failing, SHORT),
+    }
+    .unwrap();
+    // Two runs and a tail.
+    let mut want: Vec<Vec<u8>> = (0..9).map(|n| entry("base", n)).collect();
+    for (n, entries) in want.chunks(3).enumerate() {
+        store.append_batch(entries.to_vec()).unwrap();
+        if n < 2 {
+            store.seal().unwrap();
+        }
+    }
+    if has == "held" {
+        store.hold().unwrap();
+    }
+
+    left.store(at, Ordering::SeqCst);
+    let size = store.size();
+    if store.append(&entry("once", 0)).is_err() {
+        // It is in the log or not, which a store that holds the log knows.
+        store.hold().unwrap();
+        if store.size() == size {
+            store.append(&entry("once", 0)).unwrap();
+        }
+        if has == "in turns" {
+            store.release();
+        }
+    }
+    want.push(entry("once", 0));
+    retried(|| store.seal(), "nothing to seal", &what);
+    let few = "fewer than two runs to compact";
+    retried(|| store.compact(), few, &what);
+    let failed = left.swap(i64::MAX, Ordering::SeqCst) < 0;
+    assert_eq!(appended(checked(&store)), want, "{what}");
+    assert_eq!(store.live_runs().len(), 1, "{what}");
+
+    store.append(&entry("next", 0)).unwrap();
+    want.push(entry("next", 0));
+    store.seal().unwrap();
+    drop(store);
+    let store = open_alone(&memory).unwrap();
+    assert_eq!(appended(checked(&store)), want, "{what}");
+    assert_eq!(store.live_runs().len(), 2, "{what}");
+    failed
+}
+
+/// Every change that an append, a seal and a compaction make fails once, for
+/// the only writer there is, for one that holds the log meanwhile and for one
+/// that takes a turn for each. Nothing is in the log twice, and nothing that
+/// was there is gone.
+#[test]
+fn a_store_that_failed_a_change_goes_on_from_the_log_there_is() {
+    for logs in [1, 2] {
+        for has in ["alone", "held", "in turns"] {
+            for made in [false, true] {
+                let changes = (0..).find(|at| !fails_once(logs, has, made, *at));
+                // The entry, the run and the merged run are three changes each
+                // at the least.
+                assert!(changes > Some(9), "{changes:?}");
+            }
+        }
+    }
 }
 
 #[test]
