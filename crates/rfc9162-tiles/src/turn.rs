@@ -232,40 +232,46 @@ impl FileTurn {
     /// One attempt: `None` while another descriptor holds the turn.
     #[cfg(all(unix, not(target_os = "solaris")))]
     pub(crate) fn try_take(path: &Path) -> io::Result<Option<Self>> {
+        loop {
+            match Self::try_lock(open_turn(path)?, path) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                attempt => return attempt,
+            }
+        }
+    }
+
+    /// The turn through `file`, which was opened at `path`: `None` while
+    /// another descriptor holds it, and [`io::ErrorKind::Interrupted`] when
+    /// the path has to be opened again.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    fn try_lock(file: File, path: &Path) -> io::Result<Option<Self>> {
         use std::os::unix::fs::MetadataExt;
 
         use rustix::fs::{flock, FlockOperation};
         use rustix::io::Errno;
 
-        loop {
-            let file = open_turn(path)?;
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {}
-                Err(Errno::WOULDBLOCK) => return Ok(None),
-                Err(Errno::INTR) => continue,
-                Err(e) if no_locks(e) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("no kernel lock on {}: {e}", path.display()),
-                    ))
-                }
-                Err(e) => return Err(e.into()),
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Ok(None),
+            Err(e) if no_locks(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("no kernel lock on {}: {e}", path.display()),
+                ))
             }
-            // Whoever comes next locks the file the path names. When that is
-            // no longer this one, this lock keeps nobody out.
-            let mine = file.metadata()?;
-            match std::fs::metadata(path) {
-                Ok(now) if now.ino() == mine.ino() && now.dev() == mine.dev() => {
-                    return Ok(Some(Self {
-                        order: format!("{}/{}", kernel(), mine.ino()),
-                        file,
-                        process: std::process::id(),
-                    }))
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e.into()),
+        }
+        // Whoever comes next locks the file the path names. When that is no
+        // longer this one, this lock keeps nobody out.
+        let mine = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(now) if now.ino() == mine.ino() && now.dev() == mine.dev() => Ok(Some(Self {
+                order: format!("{}/{}", kernel(), mine.ino()),
+                file,
+                process: std::process::id(),
+            })),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Err(io::ErrorKind::Interrupted.into()),
         }
     }
 
@@ -533,6 +539,27 @@ mod tests {
         // so the lock it left must not read as left over.
         let second = FileTurn::try_take(&path).unwrap().unwrap();
         assert!(!second.follows(first.lock_text().as_bytes()));
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_lock_on_a_turn_file_that_was_replaced_is_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let before = open_turn(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                open_turn(&path).unwrap();
+            }
+            let late = FileTurn::try_lock(before.try_clone().unwrap(), &path);
+            assert_eq!(
+                late.err().map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted),
+                "replaced: {replaced}"
+            );
+        }
+        assert!(FileTurn::try_take(&path).unwrap().is_some());
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]
