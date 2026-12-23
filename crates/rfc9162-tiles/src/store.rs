@@ -4,9 +4,12 @@
 //! Paths are `/`-separated and relative to the store root. A write lands
 //! whole or not at all: the POSIX store writes a temporary file under the
 //! root's `.tmp`, syncs it, renames it over the path and syncs the
-//! directory, as Tessera's POSIX storage does. `create_new` links the
-//! temporary file at the path instead, which fails when something is
-//! there, so the root must be on a file system with hard links.
+//! directory, as Tessera's POSIX storage does. A directory created for that
+//! path is synced with every parent up to the first directory that already
+//! existed, so a crash cannot drop the new directory and what was written in
+//! it. `create_new` links the temporary file at the path instead, which
+//! fails when something is there, so the root must be on a file system with
+//! hard links.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -104,8 +107,8 @@ impl PosixStore {
     /// A store rooted at `root`, created when absent.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
-        fs::create_dir_all(root.join(".tmp"))?;
+        ensure_dir(&root)?;
+        ensure_dir(&root.join(".tmp"))?;
         Ok(Self { root })
     }
 
@@ -166,7 +169,9 @@ impl PosixStore {
     }
 
     /// Makes the names in `dir` durable: one that was added, moved or removed
-    /// there stays so after a crash of the machine.
+    /// there stays so after a crash of the machine. A name in a directory that
+    /// was not synced may be gone, and a directory that is gone takes what
+    /// was created inside it with it.
     pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
         #[cfg(windows)]
         {
@@ -206,6 +211,89 @@ impl PosixStore {
     }
 }
 
+/// A directory tree. [`ensure_dir`] asks only whether a directory is there,
+/// creates one level, and syncs one directory.
+trait DirSync {
+    fn is_dir(&self, path: &Path) -> io::Result<bool>;
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    fn sync_dir(&self, path: &Path) -> io::Result<()>;
+}
+
+struct OsDirs;
+
+impl DirSync for OsDirs {
+    fn is_dir(&self, path: &Path) -> io::Result<bool> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", path.display()),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(_) => Err(e),
+                Err(err) => Err(err),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        PosixStore::sync_dir(path)
+    }
+}
+
+/// Creates `dir` and every missing parent. Each new directory is synced, and
+/// so is every parent up through the first directory that already existed, so
+/// a crash cannot drop a new directory whose own sync is not enough to keep
+/// its name in the parent.
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    ensure_dir_in(dir, &OsDirs)
+}
+
+fn ensure_dir_in(dir: &Path, dirs: &impl DirSync) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dirs.is_dir(dir)? {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    let existing = loop {
+        let parent = match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if parent == cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot create {}", dir.display()),
+            ));
+        }
+        missing.push(cursor);
+        if dirs.is_dir(&parent)? {
+            break parent;
+        }
+        cursor = parent;
+    };
+    for path in missing.iter().rev() {
+        dirs.create_dir(path)?;
+    }
+    // The deepest directory first, then each parent, and last the directory
+    // that already existed: a sync makes the names in that directory durable,
+    // which is how the child just created stays after a crash.
+    for path in &missing {
+        dirs.sync_dir(path)?;
+    }
+    dirs.sync_dir(&existing)
+}
+
 impl TileStore for PosixStore {
     fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.resolve_file(path)?) {
@@ -220,7 +308,7 @@ impl TileStore for PosixStore {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
-        fs::create_dir_all(parent)?;
+        ensure_dir(parent)?;
         let temp = self.write_temp(bytes)?;
         if let Err(e) = fs::rename(&temp, &target) {
             let _ = fs::remove_file(&temp);
@@ -234,7 +322,7 @@ impl TileStore for PosixStore {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
-        fs::create_dir_all(parent)?;
+        ensure_dir(parent)?;
         let temp = self.write_temp(bytes)?;
         let linked = fs::hard_link(&temp, &target);
         // The bytes are at the path or nowhere; the temporary name goes
@@ -268,7 +356,7 @@ impl TileStore for PosixStore {
         let source = self.resolve_file(from)?;
         let target = self.resolve_file(to)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            ensure_dir(parent)?;
         }
         fs::rename(&source, &target)?;
         if let Some(parent) = target.parent() {
@@ -306,7 +394,7 @@ impl SharedStore for PosixStore {
     fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
         let path = self.resolve_file(TURN)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            ensure_dir(parent)?;
         }
         Ok(FileTurn::take(&path, wait)?.into())
     }
@@ -439,6 +527,10 @@ impl Drop for Taken {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::ffi::{OsStr, OsString};
+
     use super::*;
 
     #[test]
@@ -474,6 +566,171 @@ mod tests {
         for path in &taken {
             assert_eq!(fs::read(path).unwrap(), b"left behind");
         }
+    }
+
+    /// Names a crash may still see. A name is durable only after its parent
+    /// directory is synced; a crash drops every other name, and a directory
+    /// whose own name was dropped takes the names inside it with it.
+    struct CrashFs {
+        root: PathBuf,
+        durable: RefCell<BTreeMap<PathBuf, BTreeSet<OsString>>>,
+        pending: RefCell<BTreeMap<PathBuf, BTreeSet<OsString>>>,
+        synced: RefCell<Vec<PathBuf>>,
+    }
+
+    impl CrashFs {
+        fn new(root: &str) -> Self {
+            let root = PathBuf::from(root);
+            let fs = Self {
+                root: root.clone(),
+                durable: RefCell::new(BTreeMap::new()),
+                pending: RefCell::new(BTreeMap::new()),
+                synced: RefCell::new(Vec::new()),
+            };
+            fs.durable
+                .borrow_mut()
+                .insert(root.clone(), BTreeSet::new());
+            fs.pending.borrow_mut().insert(root, BTreeSet::new());
+            fs
+        }
+
+        fn linked(&self, parent: &Path, name: &OsStr) -> bool {
+            let durable = self.durable.borrow();
+            let pending = self.pending.borrow();
+            durable.get(parent).is_some_and(|s| s.contains(name))
+                || pending.get(parent).is_some_and(|s| s.contains(name))
+        }
+
+        fn crash(&self) {
+            for names in self.pending.borrow_mut().values_mut() {
+                names.clear();
+            }
+        }
+
+        fn has_durable_file(&self, path: &Path) -> bool {
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            self.is_dir(parent).unwrap_or(false)
+                && self
+                    .durable
+                    .borrow()
+                    .get(parent)
+                    .is_some_and(|s| s.contains(name))
+        }
+    }
+
+    impl DirSync for CrashFs {
+        fn is_dir(&self, path: &Path) -> io::Result<bool> {
+            if path == self.root {
+                return Ok(true);
+            }
+            if !path.starts_with(&self.root) {
+                return Ok(false);
+            }
+            let mut cursor = path.to_path_buf();
+            while cursor != self.root {
+                let Some(parent) = cursor.parent() else {
+                    return Ok(false);
+                };
+                let Some(name) = cursor.file_name() else {
+                    return Ok(false);
+                };
+                if !self.linked(parent, name) {
+                    return Ok(false);
+                }
+                let parent = parent.to_path_buf();
+                let is_node = self.durable.borrow().contains_key(&cursor)
+                    || self.pending.borrow().contains_key(&cursor);
+                if !is_node {
+                    return Ok(false);
+                }
+                cursor = parent;
+            }
+            Ok(true)
+        }
+
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            let parent = path.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "directory has no parent")
+            })?;
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "directory has no name")
+            })?;
+            if !self.is_dir(parent)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "parent directory is not there",
+                ));
+            }
+            self.pending
+                .borrow_mut()
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(name.to_os_string());
+            self.durable
+                .borrow_mut()
+                .entry(path.to_path_buf())
+                .or_default();
+            self.pending
+                .borrow_mut()
+                .entry(path.to_path_buf())
+                .or_default();
+            Ok(())
+        }
+
+        fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            if !self.is_dir(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "directory is not there",
+                ));
+            }
+            let names = self.pending.borrow_mut().remove(path).unwrap_or_default();
+            self.durable
+                .borrow_mut()
+                .entry(path.to_path_buf())
+                .or_default()
+                .extend(names);
+            self.pending
+                .borrow_mut()
+                .entry(path.to_path_buf())
+                .or_default();
+            self.synced.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_new_directory_and_a_file_in_it_survive_a_crash() {
+        let fs = CrashFs::new("/base");
+        ensure_dir_in(Path::new("/base/a/b"), &fs).unwrap();
+        // The file is created after the directory, then the directory is
+        // synced again, which is what a write does once the bytes are in place.
+        let file = Path::new("/base/a/b/tile");
+        fs.pending
+            .borrow_mut()
+            .entry(file.parent().unwrap().to_path_buf())
+            .or_default()
+            .insert(file.file_name().unwrap().to_os_string());
+        fs.sync_dir(file.parent().unwrap()).unwrap();
+        fs.crash();
+        assert!(
+            fs.is_dir(Path::new("/base/a/b")).unwrap(),
+            "a crash dropped the new directory"
+        );
+        assert!(
+            fs.has_durable_file(file),
+            "a crash dropped the file with the directory"
+        );
+        assert!(
+            fs.synced.borrow().iter().all(|p| p.starts_with("/base")),
+            "synced a directory above the one that already existed: {:?}",
+            fs.synced.borrow()
+        );
     }
 
     #[test]

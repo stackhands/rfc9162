@@ -51,7 +51,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::store::{PosixStore, TileStore};
+use crate::store::{ensure_dir, PosixStore, TileStore};
 use crate::turn::{
     beside, busy, see_others, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD,
 };
@@ -205,7 +205,7 @@ impl PackStore {
         let path = path.into();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                ensure_dir(parent)?;
             }
         }
         let lock_file = take_exclusive(&path)?;
@@ -244,7 +244,7 @@ impl PackStore {
         let path = path.into();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                ensure_dir(parent)?;
             }
         }
         // Creating the file writes its magic, which happens under the lock so
