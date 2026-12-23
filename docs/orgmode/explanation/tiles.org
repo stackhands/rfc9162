@@ -52,7 +52,7 @@ A waiting writer keeps its place in line with a second lock, so one that appends
 Shared writers and one from =Writer::open= exclude each other through =.state/treeState.lock=.
 A lock that no turn under the running kernel left is respected like that of a live writer: one from =Writer::open=, one from another machine, one from before a restart.
 The append then returns =Error::Locked= once its wait is over, until someone who knows that the writer is gone deletes the lock.
-Where the system has no such kernel lock, as on Windows, =open_shared= returns an =Unsupported= I/O error.
+Where the system has no such kernel lock, as on Windows, =open_shared= returns an =Unsupported= I/O error for a log in files.
 
 ** Writers on several machines
 
