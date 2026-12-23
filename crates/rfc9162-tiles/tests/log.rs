@@ -242,6 +242,49 @@ fn a_walk_over_the_entries_is_a_get_of_each() {
     assert!(walk.next().is_none());
 }
 
+/// A store that keeps the paths of what was read from it.
+#[derive(Default)]
+struct Reads {
+    store: MemoryStore,
+    paths: RefCell<Vec<String>>,
+}
+
+impl TileStore for Reads {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.paths.borrow_mut().push(path.to_string());
+        self.store.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.store.put(path, bytes)
+    }
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.store.create_new(path, bytes)
+    }
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.store.delete(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.store.rename(from, to)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.store.list(prefix)
+    }
+}
+
+#[test]
+fn a_walk_over_the_entries_reads_each_bundle_once() {
+    let store = Reads::default();
+    let mut writer = Writer::open(&store, no_keys()).unwrap();
+    writer.append_batch(entries(0..600)).unwrap();
+    let reader = Reader::open(&store, no_keys()).unwrap();
+    store.paths.take();
+    assert_eq!(reader.entries(250..600).filter(Result::is_ok).count(), 350);
+    let mut read = store.paths.take();
+    read.retain(|path| path.starts_with("tile/entries/"));
+    let bundles = ["000", "001", "002.p/88"].map(|name| format!("tile/entries/{name}"));
+    assert_eq!(read, bundles);
+}
+
 #[test]
 fn tiles_without_a_tree_state_are_all_torn() {
     let store = MemoryStore::new();
