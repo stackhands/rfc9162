@@ -193,6 +193,7 @@ pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 /// A turn on a file: its kernel lock, held through this descriptor.
 pub(crate) struct FileTurn {
+    #[cfg_attr(not(all(unix, not(target_os = "solaris"))), allow(dead_code))]
     file: File,
     order: String,
     /// The process that took the turn. A fork has a copy of this value, and
