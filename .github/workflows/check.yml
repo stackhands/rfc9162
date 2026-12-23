@@ -2,7 +2,7 @@ name: check
 
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
   pull_request:
 
 permissions:
@@ -35,6 +35,21 @@ jobs:
       # not yet on crates.io still packages.
       - name: cargo publish --dry-run
         run: cargo publish --locked --dry-run --workspace
+
+  # The oldest compiler the crates say they build with (rust-version in
+  # Cargo.toml), with the versions of the lock file, as `cargo install --locked`
+  # gives them to a user. The + goes before rust-toolchain.toml.
+  rust-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.85.1
+      - run: cargo +1.85.1 test --locked --workspace
 
   # The suite on macOS as well, where the tile store's locks and renames
   # run on another filesystem.
