@@ -14,8 +14,11 @@
 //! covers. Opening such a pack reads the index and then only the records
 //! appended after the region it covers, rather than every record; a record
 //! the index named is checked against its digest when it is read. Packs
-//! written by format v1 (no index) open by reading every record, and become
-//! v2 at their next compaction.
+//! written by format v1 (no index) open by reading every record. Compaction
+//! of a v1 or v2 pack writes v2. A pack this version creates is v3: the
+//! digest of a record covers that record's offset in the file, so a record
+//! copied to another place does not check there. A v3 pack stays v3 when it
+//! is compacted, and releases before 0.16 refuse it.
 //!
 //! Writers that share a pack ([`PackStore::open_shared`]) take
 //! `<pack>.lock` for each change rather than for their lifetime: under the
@@ -34,20 +37,30 @@
 //! be left over and the next writer on that machine removes it. A log in the
 //! pack has its own `.state/treeState.lock`, which is a path in it: where the
 //! first has to be broken by hand, this one goes with [`TileStore::delete`].
-//! The locks are named after the path of the pack, so all its writers have to
-//! open it by the same one, and none through a link to it.
+//! The lock belongs to the file, not to the path it was opened by. A symbolic
+//! link and a path that contains `..` are resolved first. Hard links in one
+//! directory then share one lock: the lock file already beside one of those
+//! names, or, when there is none, the lock beside the first name in order.
+//! A hard link in another directory is refused, because a name this directory
+//! does not hold would be a second lock, and a platform that cannot report a
+//! device and an inode is refused for the same reason.
 //!
 //! Readers open the pack without a lock and see every record whose digest
 //! holds; a reader re-reads the tail before each operation, so it sees what a
-//! writer has appended since, and reopens the pack after a compaction.
+//! writer has appended since, and reopens the pack after a compaction. An
+//! error that says the file is missing, stale, or not a pack is tried again
+//! until [`PackStore::set_read_retry`], and an error that stays is returned
+//! with that error as its cause.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -59,11 +72,14 @@ use crate::turn::{
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The first bytes of a pack file as this version writes it (format v2,
-/// whose first record may be an index).
+/// The first bytes of a pack in format v2, whose first record may be an
+/// index. Compaction of a v1 or v2 pack writes these bytes.
 pub const PACK_MAGIC: &[u8] = b"rfc9162-tiles/pack/v2\n";
 /// The first bytes of a pack file in format v1, which still opens.
 pub const PACK_MAGIC_V1: &[u8] = b"rfc9162-tiles/pack/v1\n";
+/// The first bytes of a pack this version creates. The digest of each record
+/// covers the record's offset in the file.
+pub const PACK_MAGIC_V3: &[u8] = b"rfc9162-tiles/pack/v3\n";
 
 const KIND_PUT: u8 = 1;
 const KIND_DELETE: u8 = 2;
@@ -145,6 +161,8 @@ struct Inner {
     /// What a turn at this handle holds. Changes meanwhile are part of the
     /// turn and take no lock of their own.
     turn: Option<ChangeLock>,
+    /// The digest of a record covers its offset in the file. v1 and v2 do not.
+    bound: bool,
 }
 
 /// A [`TileStore`] over one append-only file.
@@ -154,6 +172,9 @@ pub struct PackStore {
     /// Takes the lock per change ([`PackStore::open_shared`]) and waits up to
     /// this long for it; `None` for an exclusive writer or a reader.
     shared: Option<Duration>,
+    /// How long a reader retries an error that a compaction on another
+    /// machine passes through. [`Duration::ZERO`] tries once.
+    read_retry: Duration,
     inner: Arc<Mutex<Inner>>,
     /// Exclusive lock fd. Drop unlinks it only while it is still `<pack>.lock`.
     lock_file: Option<File>,
@@ -202,12 +223,7 @@ impl PackStore {
     /// takes `<path>.lock`. A pack another writer holds is refused with
     /// [`io::ErrorKind::WouldBlock`].
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_dir(parent)?;
-            }
-        }
+        let path = prepare_path(path.into())?;
         let lock_file = take_exclusive(&path)?;
         let mut store = match Self::open_with(path.clone(), true) {
             Ok(store) => store,
@@ -241,12 +257,7 @@ impl PackStore {
 
     /// [`PackStore::open_shared`] with its own wait for the lock.
     pub fn open_shared_waiting(path: impl Into<PathBuf>, wait: Duration) -> io::Result<Self> {
-        let path = path.into();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_dir(parent)?;
-            }
-        }
+        let path = prepare_path(path.into())?;
         // Creating the file writes its magic, which happens under the lock so
         // two writers creating it at once do not both write it.
         let store = {
@@ -261,13 +272,23 @@ impl PackStore {
     /// Opens the pack at `path` for reading, without a lock. The pack must
     /// exist.
     pub fn open_read(path: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::open_with(path.into(), false)
+        Self::open_with(identity_of(&path.into())?, false)
+    }
+
+    /// How long this handle retries an error a compaction on another machine
+    /// passes through: the file is missing, the handle is stale, or the file
+    /// just opened is not a pack. The default is [`SHARED_LOCK_WAIT`].
+    /// [`Duration::ZERO`] tries once. The error that stays is returned with
+    /// the error from the file system as its cause.
+    pub fn set_read_retry(&mut self, wait: Duration) {
+        self.read_retry = wait;
     }
 
     /// Removes a lock a crashed writer left. The caller knows no writer is
     /// alive; nothing here checks.
     pub fn break_lock(path: impl AsRef<Path>) -> io::Result<bool> {
-        match fs::remove_file(lock_path(path.as_ref())) {
+        let path = identity_of(path.as_ref())?;
+        match fs::remove_file(lock_path(&path)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -310,8 +331,10 @@ impl PackStore {
         self.refresh(&mut inner)?;
         let before = inner.valid_len;
         let (temp, mut out) = create_temp(&self.path, "compacting")?;
+        let bound = inner.bound;
+        let magic: &[u8] = if bound { PACK_MAGIC_V3 } else { PACK_MAGIC };
         let res = (|| -> io::Result<(u64, BTreeMap<String, Slot>)> {
-            out.write_all(PACK_MAGIC)?;
+            out.write_all(magic)?;
             let current: Vec<(String, Slot)> = inner
                 .live
                 .iter()
@@ -325,8 +348,15 @@ impl PackStore {
             let mut live = BTreeMap::new();
             let mut records = Vec::with_capacity(current.len());
             for (path, slot) in &current {
-                let stored = read_record(&mut inner.file, slot)?;
-                let record = encode_stored(KIND_PUT, slot.codec, path, &stored, slot.raw)?;
+                let stored = read_record(&mut inner.file, slot, bound)?;
+                let record = encode_stored(
+                    KIND_PUT,
+                    slot.codec,
+                    path,
+                    &stored,
+                    slot.raw,
+                    bound.then_some(offset),
+                )?;
                 let body_at = offset + (HEAD_LEN + path.len()) as u64;
                 live.insert(
                     path.clone(),
@@ -341,7 +371,7 @@ impl PackStore {
                 offset += record.len() as u64;
                 records.push(record);
             }
-            let index = encode_index(offset, &live)?;
+            let index = encode_index(offset, &live, bound.then_some(magic.len() as u64))?;
             if (PACK_MAGIC.len() as u64) + (index.len() as u64) != first {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -386,6 +416,7 @@ impl PackStore {
             dir_sync,
             torn: false,
             turn,
+            bound,
         };
         Ok(Compacted {
             before,
@@ -413,6 +444,7 @@ impl PackStore {
             path,
             writer,
             shared: None,
+            read_retry: SHARED_LOCK_WAIT,
             inner: Arc::new(Mutex::new(inner)),
             lock_file: None,
         })
@@ -464,6 +496,11 @@ impl PackStore {
     /// place can have the same one. A lock on it does: the server has none
     /// for a file that is gone.
     fn follow(&self, inner: &mut Inner, lock: &ChangeLock) -> io::Result<()> {
+        self.retry_passing(inner, |inner| self.follow_once(inner, lock))
+    }
+
+    fn follow_once(&self, inner: &mut Inner, lock: &ChangeLock) -> io::Result<()> {
+        check_fault(&self.path)?;
         let now = File::open(&self.path)?;
         let turn = lock.turn.is_some();
         // Without kernel locks an error may say no more than that.
@@ -526,6 +563,11 @@ impl PackStore {
     /// Reads records a writer appended since, or reopens the pack when a
     /// compaction replaced the file. An exclusive writer's view is its own.
     fn refresh(&self, inner: &mut Inner) -> io::Result<()> {
+        self.retry_passing(inner, |inner| self.refresh_once(inner))
+    }
+
+    fn refresh_once(&self, inner: &mut Inner) -> io::Result<()> {
+        check_fault(&self.path)?;
         self.retry_dir(inner);
         let alone = self.writer && self.shared.is_none();
         if alone || inner.turn.is_some() {
@@ -552,6 +594,41 @@ impl PackStore {
         Ok(())
     }
 
+    /// Runs `once`, and when the file system says the pack was replaced,
+    /// opens it again until [`Self::read_retry`] is spent. An error that
+    /// stays carries the file-system error as its cause.
+    fn retry_passing(
+        &self,
+        inner: &mut Inner,
+        mut once: impl FnMut(&mut Inner) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match once(inner) {
+                Ok(()) => return Ok(()),
+                Err(e) if passing(&e) => {
+                    if self.read_retry.saturating_sub(start.elapsed()).is_zero() {
+                        return Err(with_cause(e));
+                    }
+                    match self.reload(inner) {
+                        Ok(()) => return Ok(()),
+                        Err(re) if !passing(&re) => return Err(re),
+                        Err(re) => {
+                            let left = self.read_retry.saturating_sub(start.elapsed());
+                            if left.is_zero() {
+                                return Err(with_cause(re));
+                            }
+                            std::thread::sleep(pause.min(left));
+                            pause = (pause * 2).min(Duration::from_millis(16));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn append(&self, inner: &mut Inner, kind: u8, path: &str, body: &[u8]) -> io::Result<Slot> {
         self.need_writer()?;
         // `MAX_BODY_LEN` is this bound: what fits the four-byte raw length.
@@ -569,8 +646,8 @@ impl PackStore {
         };
         let stored_len = u32::try_from(stored.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stored body over 4 GiB"))?;
-        let record = encode_stored(kind, codec, path, &stored, raw)?;
         let at = inner.valid_len;
+        let record = encode_stored(kind, codec, path, &stored, raw, inner.bound.then_some(at))?;
         inner.torn = true;
         inner.file.seek(SeekFrom::Start(at))?;
         inner.file.write_all(&record)?;
@@ -643,6 +720,7 @@ fn file_replaced(path: &Path, path_meta: &fs::Metadata, file: &File) -> io::Resu
 
 /// Opens the pack file and reads its records.
 fn load(path: &Path, writer: bool) -> io::Result<Inner> {
+    check_fault(path)?;
     let file = OpenOptions::new()
         .read(true)
         .write(writer)
@@ -657,25 +735,46 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
         dir_sync: false,
         torn: false,
         turn: None,
+        bound: false,
     };
     let _ = see_others(&inner.file);
     let len = inner.file.metadata()?.len();
-    if len == 0 {
-        if !writer {
+    if len < PACK_MAGIC.len() as u64 {
+        // A file cut inside the magic holds no record. A writer takes it
+        // over when its bytes are a prefix of a magic this code knows;
+        // anything else, and every reader, leaves the file as it is.
+        let mut got = vec![0u8; len as usize];
+        if len > 0 {
+            inner.file.seek(SeekFrom::Start(0))?;
+            inner.file.read_exact(&mut got)?;
+        }
+        let prefix = [PACK_MAGIC, PACK_MAGIC_V1, PACK_MAGIC_V3]
+            .iter()
+            .any(|magic| magic.starts_with(&got));
+        if !(writer && prefix) {
+            let why = if len == 0 {
+                "is empty, not a pack"
+            } else {
+                "is not a pack"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} is empty, not a pack", path.display()),
+                format!("{} {why}", path.display()),
             ));
         }
-        inner.file.write_all(PACK_MAGIC)?;
+        inner.file.set_len(0)?;
+        inner.file.seek(SeekFrom::Start(0))?;
+        inner.file.write_all(PACK_MAGIC_V3)?;
         inner.file.sync_all()?;
-        inner.valid_len = PACK_MAGIC.len() as u64;
+        inner.valid_len = PACK_MAGIC_V3.len() as u64;
+        inner.bound = true;
     } else {
         let mut magic = vec![0u8; PACK_MAGIC.len()];
         inner.file.seek(SeekFrom::Start(0))?;
-        let v2 = match inner.file.read_exact(&mut magic) {
-            Ok(()) if magic == PACK_MAGIC => true,
-            Ok(()) if magic == PACK_MAGIC_V1 => false,
+        let (indexed, bound) = match inner.file.read_exact(&mut magic) {
+            Ok(()) if magic == PACK_MAGIC_V3 => (true, true),
+            Ok(()) if magic == PACK_MAGIC => (true, false),
+            Ok(()) if magic == PACK_MAGIC_V1 => (false, false),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -683,11 +782,12 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
                 ))
             }
         };
+        inner.bound = bound;
         inner.valid_len = PACK_MAGIC.len() as u64;
-        if v2 {
+        if indexed {
             read_index(&mut inner, len)?;
         }
-        if v2 && inner.valid_len == PACK_MAGIC.len() as u64 {
+        if indexed && inner.valid_len == PACK_MAGIC.len() as u64 {
             skip_unusable_index(&mut inner, len)?;
         }
         scan(&mut inner)?;
@@ -696,6 +796,7 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
     if writer {
         sync_parent(path)?;
     }
+    same_file(path, &inner.file)?;
     Ok(inner)
 }
 
@@ -716,7 +817,8 @@ impl TileStore for PackStore {
         let Some(slot) = inner.live.get(path).copied() else {
             return Ok(None);
         };
-        let stored = read_record(&mut inner.file, &slot)?;
+        let bound = inner.bound;
+        let stored = read_record(&mut inner.file, &slot, bound)?;
         Ok(Some(unpack(&slot, stored)?))
     }
 
@@ -1042,6 +1144,273 @@ fn new_lock(lock: &Path, text: &str) -> io::Result<Option<File>> {
     }
 }
 
+/// The path whose lock and turn belong to the file `path` names.
+fn prepare_path(path: PathBuf) -> io::Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir(parent)?;
+        }
+    }
+    identity_of(&path)
+}
+
+/// Resolves symbolic links and `..`, then picks one hard link in that
+/// directory. A link outside the directory, or two lock files, is refused.
+fn identity_of(path: &Path) -> io::Result<PathBuf> {
+    let canon = canonical_pack(path)?;
+    let id = match file_id_path(&canon) {
+        Ok(id) => id,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(canon),
+        Err(e) => return Err(e),
+    };
+    if id.nlink == 1 {
+        // The file has no other name, so its directory needs no search.
+        return Ok(canon);
+    }
+    let parent = canon.parent().unwrap_or(Path::new("."));
+    let mut names = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let child = entry.path();
+        if !fs::symlink_metadata(&child)?.is_file() {
+            continue;
+        }
+        let Ok(other) = file_id_path(&child) else {
+            continue;
+        };
+        if other.dev == id.dev && other.ino == id.ino {
+            names.push(entry.file_name());
+        }
+    }
+    if names.is_empty() {
+        return Ok(canon);
+    }
+    if id.nlink > names.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} has {} hard links and this directory has {}",
+                canon.display(),
+                id.nlink,
+                names.len()
+            ),
+        ));
+    }
+    names.sort();
+    let locked: Vec<_> = names
+        .iter()
+        .filter(|name| lock_path(&parent.join(name)).exists())
+        .cloned()
+        .collect();
+    if locked.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has more than one lock file", canon.display()),
+        ));
+    }
+    let chosen = locked.first().unwrap_or(&names[0]);
+    Ok(parent.join(chosen))
+}
+
+fn canonical_pack(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pack path has no file name"))?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(found) => Ok(found),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symbolic link", path.display()),
+            )),
+            Err(e) => Err(e),
+        },
+        Ok(meta) if meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a directory", path.display()),
+        )),
+        Ok(_) => fs::canonicalize(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            Ok(fs::canonicalize(parent)?.join(name))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+struct FileId {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+}
+
+fn file_id_path(path: &Path) -> io::Result<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let file = File::open(path)?;
+        file_id_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform does not report a device and inode, so two names of one pack cannot be told apart",
+        ))
+    }
+}
+
+fn file_id_file(file: &File) -> io::Result<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        Ok(FileId {
+            dev: info.volume_serial_number(),
+            ino: info.file_index(),
+            nlink: info.number_of_links(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform does not report a device and inode, so two names of one pack cannot be told apart",
+        ))
+    }
+}
+
+/// The open file is the one `path` names now. A replacement between the
+/// lookup and the open is refused rather than locked under the old name.
+fn same_file(path: &Path, file: &File) -> io::Result<()> {
+    let named = file_id_path(path)?;
+    let open = file_id_file(file)?;
+    if named.dev != open.dev || named.ino != open.ino {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pack file changed while it was opened",
+        ));
+    }
+    Ok(())
+}
+
+/// An error a reader can see for a moment after another machine compacts
+/// the pack: the name is gone, the handle is stale, or the new file was
+/// caught before its magic was written.
+fn passing(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || err.kind() == io::ErrorKind::StaleNetworkFileHandle
+        || err.to_string().contains("is not a pack")
+}
+
+/// `err` returned again, with `err` itself as the cause.
+fn with_cause(err: io::Error) -> io::Error {
+    let message = err.to_string();
+    let kind = err.kind();
+    io::Error::new(
+        kind,
+        WithCause {
+            message,
+            source: err,
+        },
+    )
+}
+
+#[derive(Debug)]
+struct WithCause {
+    message: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for WithCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WithCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Fault {
+    NotFound,
+    Stale,
+    NotAPack,
+}
+
+#[cfg(test)]
+struct FaultPlan {
+    once: VecDeque<Fault>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAULTS: std::cell::RefCell<FaultPlan> =
+        const { std::cell::RefCell::new(FaultPlan { once: VecDeque::new() }) };
+}
+
+#[cfg(test)]
+fn push_fault(fault: Fault) {
+    FAULTS.with(|slot| slot.borrow_mut().once.push_back(fault));
+}
+
+#[cfg(test)]
+fn clear_faults() {
+    FAULTS.with(|slot| {
+        slot.borrow_mut().once.clear();
+    });
+}
+
+fn check_fault(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let fault = FAULTS.with(|slot| slot.borrow_mut().once.pop_front());
+        if let Some(fault) = fault {
+            return Err(match fault {
+                Fault::NotFound => {
+                    io::Error::new(io::ErrorKind::NotFound, "No such file or directory")
+                }
+                Fault::Stale => {
+                    io::Error::new(io::ErrorKind::StaleNetworkFileHandle, "Stale file handle")
+                }
+                Fault::NotAPack => io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not a pack", path.display()),
+                ),
+            });
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
 fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1089,8 +1458,16 @@ fn reopen_write(path: &Path, stale: &mut File) -> io::Result<File> {
     }
 }
 
-/// The framing of a record whose stored body is already encoded.
-fn encode_stored(kind: u8, codec: u8, path: &str, stored: &[u8], raw: u32) -> io::Result<Vec<u8>> {
+/// The framing of a record whose stored body is already encoded. `at` is the
+/// record's offset in the file when the pack binds digests to that offset.
+fn encode_stored(
+    kind: u8,
+    codec: u8,
+    path: &str,
+    stored: &[u8],
+    raw: u32,
+    at: Option<u64>,
+) -> io::Result<Vec<u8>> {
     let path_len = u16::try_from(path.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path over 64 KiB"))?;
     let stored_len = u32::try_from(stored.len())
@@ -1103,15 +1480,19 @@ fn encode_stored(kind: u8, codec: u8, path: &str, stored: &[u8], raw: u32) -> io
     out.extend_from_slice(&raw.to_be_bytes());
     out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(stored);
-    let digest = Sha256::digest(&out);
-    out.extend_from_slice(&digest);
+    let mut hasher = Sha256::new();
+    if let Some(at) = at {
+        hasher.update(at.to_be_bytes());
+    }
+    hasher.update(&out);
+    out.extend_from_slice(&hasher.finalize());
     Ok(out)
 }
 
 /// The stored body of the `PUT` record at `slot`, checked against the
 /// record's digest and head: a record an index named was not read when the
 /// pack opened, so it is checked here.
-fn read_record(file: &mut File, slot: &Slot) -> io::Result<Vec<u8>> {
+fn read_record(file: &mut File, slot: &Slot, bound: bool) -> io::Result<Vec<u8>> {
     let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "pack record fails its digest");
     if slot.offset < slot.start {
         return Err(corrupt());
@@ -1145,6 +1526,9 @@ fn read_record(file: &mut File, slot: &Slot) -> io::Result<Vec<u8>> {
     let mut digest = [0u8; DIGEST_LEN];
     file.read_exact(&mut digest).map_err(|_| corrupt())?;
     let mut hasher = Sha256::new();
+    if bound {
+        hasher.update(slot.start.to_be_bytes());
+    }
     hasher.update(head);
     hasher.update(&path);
     hasher.update(&stored);
@@ -1223,7 +1607,11 @@ fn drop_live(inner: &mut Inner, path: &str) {
 
 /// The index record of a compacted pack: the length it covers and, per live
 /// path in path order, where the body sits.
-fn encode_index(covered: u64, live: &BTreeMap<String, Slot>) -> io::Result<Vec<u8>> {
+fn encode_index(
+    covered: u64,
+    live: &BTreeMap<String, Slot>,
+    at: Option<u64>,
+) -> io::Result<Vec<u8>> {
     let mut body = Vec::with_capacity(INDEX_FIXED + live.len() * INDEX_PER_PATH);
     body.extend_from_slice(&covered.to_be_bytes());
     let n = u32::try_from(live.len())
@@ -1242,7 +1630,7 @@ fn encode_index(covered: u64, live: &BTreeMap<String, Slot>) -> io::Result<Vec<u
     }
     let raw = u32::try_from(body.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index over 4 GiB"))?;
-    encode_stored(KIND_INDEX, CODEC_RAW, "", &body, raw)
+    encode_stored(KIND_INDEX, CODEC_RAW, "", &body, raw, at)
 }
 
 /// Takes the live table from a v2 pack's index record when its digest
@@ -1272,7 +1660,8 @@ fn read_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
     let framed_len = (HEAD_LEN as u64) + u64::from(stored_len_u32);
     // Hash in fixed chunks. A hole is not read into a `Vec` just because
     // the logical length reaches it.
-    if span_unallocated(&inner.file, framed_len)? || !hash_matches(&mut inner.file, at, framed_len)?
+    if span_unallocated(&inner.file, framed_len)?
+        || !hash_matches(&mut inner.file, at, framed_len, inner.bound)?
     {
         return Ok(());
     }
@@ -1342,7 +1731,7 @@ fn skip_unusable_index(inner: &mut Inner, file_len: u64) -> io::Result<()> {
         inner.valid_len = end;
         return Ok(());
     }
-    match probe_record(&mut inner.file, end, file_len)? {
+    match probe_record(&mut inner.file, end, file_len, inner.bound)? {
         Probe::Good { .. } => {
             inner.valid_len = end;
             Ok(())
@@ -1409,13 +1798,14 @@ fn parse_index(body: &[u8], first: u64) -> Option<(u64, Vec<(String, Slot)>)> {
 /// If that span cannot be found without ignoring an unsearched region, this
 /// returns [`io::ErrorKind::InvalidData`] and does not move `valid_len`.
 fn scan(inner: &mut Inner) -> io::Result<()> {
+    let bound = inner.bound;
     let mut at = inner.valid_len;
     let end = inner.file.metadata()?.len();
     loop {
         if at >= end {
             break;
         }
-        match probe_record(&mut inner.file, at, end)? {
+        match probe_record(&mut inner.file, at, end, bound)? {
             Probe::Torn => break,
             Probe::Good {
                 rec_end,
@@ -1451,17 +1841,19 @@ fn scan(inner: &mut Inner) -> io::Result<()> {
                 }
                 at = rec_end;
             }
-            Probe::Mismatch { rec_end } => match resync(&mut inner.file, at, Some(rec_end), end)? {
-                Resync::Found(next) if next > at => at = next,
-                Resync::NoneInFile => break,
-                Resync::Found(_) | Resync::Incomplete => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "pack record fails its digest; suffix left untouched",
-                    ));
+            Probe::Mismatch { rec_end } => {
+                match resync(&mut inner.file, at, Some(rec_end), end, bound)? {
+                    Resync::Found(next) if next > at => at = next,
+                    Resync::NoneInFile => break,
+                    Resync::Found(_) | Resync::Incomplete => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "pack record fails its digest; suffix left untouched",
+                        ));
+                    }
                 }
-            },
-            Probe::Hostile { rec_end } => match resync(&mut inner.file, at, rec_end, end)? {
+            }
+            Probe::Hostile { rec_end } => match resync(&mut inner.file, at, rec_end, end, bound)? {
                 Resync::Found(next) if next > at => at = next,
                 Resync::NoneInFile => break,
                 Resync::Found(_) | Resync::Incomplete => {
@@ -1539,9 +1931,12 @@ fn span_unallocated(file: &File, span: u64) -> io::Result<bool> {
 
 /// SHA-256 of the `framed_len` bytes at `at`, compared with the 32 bytes
 /// that follow them. The body is never buffered.
-fn hash_matches(file: &mut File, at: u64, framed_len: u64) -> io::Result<bool> {
+fn hash_matches(file: &mut File, at: u64, framed_len: u64, bound: bool) -> io::Result<bool> {
     file.seek(SeekFrom::Start(at))?;
     let mut hasher = Sha256::new();
+    if bound {
+        hasher.update(at.to_be_bytes());
+    }
     let mut left = framed_len;
     let mut buf = [0u8; HASH_CHUNK];
     while left > 0 {
@@ -1555,7 +1950,7 @@ fn hash_matches(file: &mut File, at: u64, framed_len: u64) -> io::Result<bool> {
     Ok(hasher.finalize().as_slice() == digest)
 }
 
-fn probe_record(file: &mut File, at: u64, end: u64) -> io::Result<Probe> {
+fn probe_record(file: &mut File, at: u64, end: u64, bound: bool) -> io::Result<Probe> {
     if end.saturating_sub(at) < HEAD_LEN as u64 {
         return Ok(Probe::Torn);
     }
@@ -1593,7 +1988,7 @@ fn probe_record(file: &mut File, at: u64, end: u64) -> io::Result<Probe> {
             rec_end: Some(rec_end),
         });
     }
-    if !hash_matches(file, at, framed)? {
+    if !hash_matches(file, at, framed, bound)? {
         return Ok(Probe::Mismatch { rec_end });
     }
     let mut path_buf = vec![0u8; path_len as usize];
@@ -1619,10 +2014,16 @@ fn probe_record(file: &mut File, at: u64, end: u64) -> io::Result<Probe> {
     })
 }
 
-fn resync(file: &mut File, at: u64, claimed_end: Option<u64>, file_end: u64) -> io::Result<Resync> {
+fn resync(
+    file: &mut File,
+    at: u64,
+    claimed_end: Option<u64>,
+    file_end: u64,
+    bound: bool,
+) -> io::Result<Resync> {
     if let Some(claimed) = claimed_end {
         if claimed > at && claimed < file_end {
-            if let Probe::Good { .. } = probe_record(file, claimed, file_end)? {
+            if let Probe::Good { .. } = probe_record(file, claimed, file_end, bound)? {
                 return Ok(Resync::Found(claimed));
             }
         }
@@ -1656,7 +2057,7 @@ fn resync(file: &mut File, at: u64, claimed_end: Option<u64>, file_end: u64) -> 
             pos += 1;
             continue;
         }
-        if let Probe::Good { .. } = probe_record(file, pos, file_end)? {
+        if let Probe::Good { .. } = probe_record(file, pos, file_end, bound)? {
             return Ok(Resync::Found(pos));
         }
         pos += 1;
@@ -1756,6 +2157,7 @@ mod tests {
             dir_sync: false,
             torn: false,
             turn: None,
+            bound: std::fs::read(&pack).unwrap().starts_with(PACK_MAGIC_V3),
         };
         let len = file.seek(SeekFrom::End(0)).unwrap();
         read_index(&mut inner, len).unwrap();
@@ -1814,6 +2216,7 @@ mod tests {
                     &format!("p/{i}"),
                     &raw,
                     raw.len() as u32,
+                    None,
                 )
                 .unwrap(),
             );
@@ -1948,7 +2351,7 @@ mod tests {
                 codec: CODEC_RAW,
             },
         );
-        let record = encode_index(1024, &live).unwrap();
+        let record = encode_index(1024, &live, None).unwrap();
         let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
         assert!(parse_index(body, 32).is_none());
 
@@ -1963,7 +2366,7 @@ mod tests {
                 codec: CODEC_RAW,
             },
         );
-        let record = encode_index(1024, &live).unwrap();
+        let record = encode_index(1024, &live, None).unwrap();
         let body = &record[HEAD_LEN..record.len() - DIGEST_LEN];
         assert_eq!(parse_index(body, 32).unwrap().1.len(), 1);
     }
@@ -2013,5 +2416,192 @@ mod tests {
         let err = unpack(&slot(payload.len() + 1), compressed.clone()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!err.to_string().contains("DEFLATE can produce"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_cut_inside_its_magic_is_taken_over_by_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        // A prefix of v2 is also a prefix of v1 and v3 until the version digit.
+        std::fs::write(&pack, &PACK_MAGIC[..8]).unwrap();
+        let store = PackStore::open(&pack).unwrap();
+        store.put("a", b"1").unwrap();
+        drop(store);
+        let bytes = std::fs::read(&pack).unwrap();
+        assert!(bytes.starts_with(PACK_MAGIC_V3));
+        let reader = PackStore::open_read(&pack).unwrap();
+        assert_eq!(reader.get("a").unwrap().as_deref(), Some(&b"1"[..]));
+
+        // The version digit itself, still shorter than the magic, and only a
+        // prefix of v2. A writer takes that over too: it holds no record.
+        std::fs::write(&pack, &PACK_MAGIC[..PACK_MAGIC.len() - 1]).unwrap();
+        let store = PackStore::open(&pack).unwrap();
+        store.put("b", b"2").unwrap();
+        drop(store);
+        assert_eq!(
+            PackStore::open_read(&pack)
+                .unwrap()
+                .get("b")
+                .unwrap()
+                .unwrap(),
+            b"2"
+        );
+    }
+
+    #[test]
+    fn a_short_file_that_is_not_a_magic_prefix_stays_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        std::fs::write(&pack, b"not-magic").unwrap();
+        let err = match PackStore::open(&pack) {
+            Ok(_) => panic!("a short file that is not a magic prefix was opened"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("is not a pack"), "{err}");
+        assert_eq!(std::fs::read(&pack).unwrap(), b"not-magic");
+        assert!(PackStore::open_read(&pack).is_err());
+        assert_eq!(std::fs::read(&pack).unwrap(), b"not-magic");
+    }
+
+    #[test]
+    fn a_reader_does_not_take_over_a_magic_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let prefix = &PACK_MAGIC[..4];
+        std::fs::write(&pack, prefix).unwrap();
+        let err = match PackStore::open_read(&pack) {
+            Ok(_) => panic!("a reader took over a magic prefix"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("is not a pack"), "{err}");
+        assert_eq!(std::fs::read(&pack).unwrap(), prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_names_of_one_pack_share_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let store = PackStore::open(&pack).unwrap();
+        store.put("a", b"1").unwrap();
+        drop(store);
+
+        let link = dir.path().join("pack.link");
+        std::os::unix::fs::symlink(&pack, &link).unwrap();
+        let held = PackStore::open(&pack).unwrap();
+        let err = match PackStore::open(&link) {
+            Ok(_) => panic!("second name took its own lock"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        drop(held);
+
+        let also = dir.path().join("also");
+        std::fs::hard_link(&pack, &also).unwrap();
+        let held = PackStore::open(&pack).unwrap();
+        let err = match PackStore::open(&also) {
+            Ok(_) => panic!("hard link took its own lock"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        // The path with `..` is the same file and the same lock.
+        let via = dir.path().join("sub");
+        std::fs::create_dir(&via).unwrap();
+        let via = via.join("..").join("pack");
+        let err = match PackStore::open(&via) {
+            Ok(_) => panic!("path with .. took its own lock"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        drop(held);
+        let reader = PackStore::open_read(&also).unwrap();
+        assert_eq!(reader.get("a").unwrap().unwrap(), b"1");
+        drop(reader);
+
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let elsewhere = other.join("pack");
+        std::fs::hard_link(&pack, &elsewhere).unwrap();
+        let err = match PackStore::open(&elsewhere) {
+            Ok(_) => panic!("hard link in another directory was opened"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        let err = match PackStore::open(&pack) {
+            Ok(_) => panic!("a pack with a hard link elsewhere was opened"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    #[test]
+    fn a_pack_stored_inside_a_pack_is_not_read_as_the_outer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner_path = dir.path().join("inner");
+        let inner = PackStore::open(&inner_path).unwrap();
+        inner.put("inner-key", b"inner-value").unwrap();
+        drop(inner);
+        let inner_bytes = std::fs::read(&inner_path).unwrap();
+
+        let outer_path = dir.path().join("outer");
+        let outer = PackStore::open(&outer_path).unwrap();
+        outer.put("blob", &inner_bytes).unwrap();
+        outer.put("outer-key", b"outer-value").unwrap();
+        drop(outer);
+
+        let mut bytes = std::fs::read(&outer_path).unwrap();
+        // One bit of the first record's stored length. The record no longer
+        // checks, and the bytes of the inner pack sit in what follows.
+        bytes[PACK_MAGIC_V3.len() + 7] ^= 0x01;
+        std::fs::write(&outer_path, &bytes).unwrap();
+
+        let reader = PackStore::open_read(&outer_path).unwrap();
+        assert_eq!(reader.get("inner-key").unwrap(), None);
+        assert_eq!(
+            reader.get("outer-key").unwrap().as_deref(),
+            Some(&b"outer-value"[..])
+        );
+    }
+
+    #[test]
+    fn a_reader_retries_a_passing_error_and_returns_one_that_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let store = PackStore::open(&pack).unwrap();
+        store.put("a", b"1").unwrap();
+        drop(store);
+        let mut reader = PackStore::open_read(&pack).unwrap();
+        reader.set_read_retry(Duration::from_secs(1));
+        clear_faults();
+        for fault in [Fault::NotFound, Fault::Stale, Fault::NotAPack] {
+            push_fault(fault);
+            assert_eq!(reader.get("a").unwrap().unwrap(), b"1");
+        }
+        reader.set_read_retry(Duration::ZERO);
+        push_fault(Fault::NotFound);
+        let err = reader.get("a").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let source = std::error::Error::source(&err).unwrap();
+        assert_eq!(source.to_string(), "No such file or directory");
+        push_fault(Fault::Stale);
+        let err = reader.get("a").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StaleNetworkFileHandle);
+        assert_eq!(
+            std::error::Error::source(&err).unwrap().to_string(),
+            "Stale file handle"
+        );
+        push_fault(Fault::NotAPack);
+        let err = reader.get("a").unwrap_err();
+        assert!(err.to_string().contains("is not a pack"), "{err}");
+        assert!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .to_string()
+                .contains("is not a pack"),
+            "{err:?}"
+        );
+        clear_faults();
+        assert_eq!(reader.get("a").unwrap().unwrap(), b"1");
     }
 }

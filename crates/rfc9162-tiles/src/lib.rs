@@ -50,7 +50,9 @@ pub use error::{Error, Result};
 pub use index::{KeyFn, Manifest, Sidecar};
 pub use layout::{Layout, Tile};
 pub use log::{Reader, TreeState, Writer};
-pub use pack::{Compacted, PackStore, MAX_BODY_LEN, PACK_MAGIC, PACK_MAGIC_V1, SHARED_LOCK_WAIT};
+pub use pack::{
+    Compacted, PackStore, MAX_BODY_LEN, PACK_MAGIC, PACK_MAGIC_V1, PACK_MAGIC_V3, SHARED_LOCK_WAIT,
+};
 pub use store::{MemoryStore, PosixStore, TileStore};
 pub use tree::{Frontier, Hash, TileHashReader};
 pub use turn::{SharedStore, StoreTurn};

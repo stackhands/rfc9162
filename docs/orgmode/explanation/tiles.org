@@ -63,8 +63,9 @@ They do not on a file system that grants a kernel lock to everyone who asks: ent
 When a writer dies, the next writer on the same machine removes its locks.
 Writers on other machines leave them alone, and so does everyone once that machine has restarted, until someone who knows that the writer is gone removes them: =<pack>.lock= with =PackStore::break_lock=, and =.state/treeState.lock= and =.state/publish.lock= with =TileStore::delete=, which works in a pack as in a directory.
 
-After a compaction a reader on another machine can get an error for a while, such as =Stale file handle= or =No such file or directory=, until that machine looks for the pack again.
-What it read before is still true; it only has to ask again.
+After a compaction a reader on another machine can get an error for a while, such as =Stale file handle=, =No such file or directory=, or a file that is not yet a pack.
+The reader opens the path again until the bound set by =PackStore::set_read_retry=, which starts at =SHARED_LOCK_WAIT=, and an error that stays is returned with the file-system error as its cause.
+What it read before is still true.
 
 ** Keys and single-file packs
 
@@ -72,6 +73,12 @@ Every entry receives the identity key =SHA-256(entry)= plus any keys returned by
 Sealed bundles write =tile/index/<N>= (a 10-bits-per-key split-block Bloom filter plus sorted =(key, offset)= pairs) and record the sidecar SHA-256 in =manifest=.
 
 =PackStore= packs all paths into one append-only file with per-record SHA-256 trailers (so torn tails are ignored) and DEFLATE compression when smaller.
+A pack this version creates begins with =rfc9162-tiles/pack/v3=, which releases before 0.16 refuse.
+The digest covers the record's file offset as eight big-endian bytes and then the record without the digest, so a pack stored as the body of a record does not check at that other offset.
+A pack that begins with =rfc9162-tiles/pack/v2= or =rfc9162-tiles/pack/v1= still opens; those digests do not cover the offset, which is what 0.14 and 0.15 wrote.
+Compaction of a v1 or v2 pack writes v2, and compaction of a v3 pack writes v3.
+A file shorter than the magic whose bytes are a prefix of a known magic holds no record: a writer takes it over, and a reader leaves it.
+Any other short file stays an error.
 A record body is at most =MAX_BODY_LEN=, 4 GiB less one byte, on write and on read; a compressed record that states a length over 1032 times its stored bytes, more than DEFLATE can expand to, is refused without being inflated.
 =compact= rewrites the pack with one record per live path and atomically renames it into place without altering tree hashes or proofs.
 See [[file:../howto/rfc9162-tiles.org][the rfc9162-tiles how-to]] for concrete directory and pack recipes.
