@@ -26,5 +26,7 @@ serde_json = "1"
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 tempfile = "3"
 miniz_oxide = "0.9"
+# The index of an open file on Windows, for the pack a compaction replaced.
+winapi-util = "0.1.6"
 # Descriptor-relative opens (openat, O_NOFOLLOW) for the sidecar directory walk.
 rustix = { version = "1", features = ["fs"] }

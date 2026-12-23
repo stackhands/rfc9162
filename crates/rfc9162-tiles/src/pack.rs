@@ -429,7 +429,7 @@ impl PackStore {
             return Ok(());
         }
         let meta = fs::metadata(&self.path)?;
-        if file_replaced(&meta, &inner.file)? {
+        if file_replaced(&self.path, &meta, &inner.file)? {
             *inner = load(&self.path, self.writer)?;
             return Ok(());
         }
@@ -472,22 +472,29 @@ impl PackStore {
     }
 }
 
-fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
-    let fd = file.metadata()?;
+/// Whether the path names another file than `file`, because a compaction put
+/// a new pack in its place.
+fn file_replaced(path: &Path, path_meta: &fs::Metadata, file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        let fd = file.metadata()?;
         Ok(path_meta.ino() != fd.ino() || path_meta.dev() != fd.dev())
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        Ok(path_meta.file_index() != fd.file_index()
-            || path_meta.volume_serial_number() != fd.volume_serial_number())
+        // The standard library gives the index of a file on nightly compilers only.
+        use winapi_util::file::information;
+        let _ = path_meta;
+        let named = information(File::open(path)?)?;
+        let open = information(file)?;
+        Ok(named.file_index() != open.file_index()
+            || named.volume_serial_number() != open.volume_serial_number())
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path_meta, fd);
+        let _ = (path, path_meta, file);
         Ok(true)
     }
 }
