@@ -716,24 +716,31 @@ fn a_held_log_takes_several_changes_and_lets_nobody_between_them() {
     assert_eq!(checked(store), want);
 }
 
-/// A compaction puts a new file in the place of the pack. The turn it is part
-/// of goes on with that one.
+/// A compaction puts a new file in the place of the pack, and so does somebody
+/// who brings back a copy of it. The turn goes on with that one.
 #[test]
-fn a_turn_at_a_pack_outlasts_a_compaction() {
+fn a_turn_at_a_pack_outlasts_the_file_it_began_with() {
     let dir = tempfile::tempdir().unwrap();
-    let open = || PackStore::open_shared(dir.path().join("pack")).unwrap();
+    let [path, copy] = ["pack", "copy"].map(|name| dir.path().join(name));
+    let open = || PackStore::open_shared(&path).unwrap();
     let (one, other) = (open(), open());
+    let refused = || other.turn(SHORT).err().map(|e| e.kind());
     let turn = one.turn(SHORT).unwrap();
     one.put("a", b"first").unwrap();
     one.put("a", b"second").unwrap();
     one.compact().unwrap();
     one.put("b", b"third").unwrap();
-    let refused = other.turn(SHORT).err().map(|e| e.kind());
-    assert_eq!(refused, Some(io::ErrorKind::WouldBlock));
+    assert_eq!(refused(), Some(io::ErrorKind::WouldBlock));
+    fs::copy(&path, &copy).unwrap();
+    fs::rename(&copy, &path).unwrap();
+    assert_eq!(one.get("b").unwrap(), Some(b"third".to_vec()));
+    assert_eq!(refused(), Some(io::ErrorKind::WouldBlock));
+    one.put("c", b"fourth").unwrap();
     drop(turn);
     let _turn = other.turn(SHORT).unwrap();
-    let read = ["a", "b"].map(|path| other.get(path).unwrap());
-    assert_eq!(read, [&b"second"[..], b"third"].map(|b| Some(b.to_vec())));
+    let read = ["a", "b", "c"].map(|path| other.get(path).unwrap());
+    let want: [&[u8]; 3] = [b"second", b"third", b"fourth"];
+    assert_eq!(read, want.map(|bytes| Some(bytes.to_vec())));
 }
 
 #[test]
