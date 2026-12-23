@@ -42,6 +42,7 @@ pub mod log;
 pub mod pack;
 pub mod store;
 pub mod tree;
+pub mod turn;
 
 pub use bloom::Bloom;
 pub use checkpoint::{Checkpoint, Cosigner, Note, Signer, Verifier};
@@ -52,3 +53,4 @@ pub use log::{Reader, TreeState, Writer};
 pub use pack::{Compacted, PackStore, MAX_BODY_LEN, PACK_MAGIC, PACK_MAGIC_V1, SHARED_LOCK_WAIT};
 pub use store::{MemoryStore, PosixStore, TileStore};
 pub use tree::{Frontier, Hash, TileHashReader};
+pub use turn::{SharedStore, StoreTurn};

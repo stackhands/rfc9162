@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::error::{Error, Result};
-use crate::layout::{Layout, Tile, HASH_SIZE, TILE_HEIGHT, TILE_WIDTH};
+use crate::layout::{Layout, Tile, HASH_SIZE, TILE_HEIGHT, TILE_WIDTH, TREE_STATE};
 use crate::store::TileStore;
 
 /// A hash as the tree stores it.
@@ -190,9 +190,8 @@ impl Frontier {
     }
 }
 
-/// The hashes of `tile`. A partial tile a writer has since widened is read
-/// from the widest partial or the full tile, whose first `width` hashes it
-/// was, since a writer keeps only the widest partial of a tail tile.
+/// The hashes of `tile`, for a partial tile that a writer has since widened
+/// from the front of the wider one.
 fn read_tile(store: &impl TileStore, tile: &Tile) -> Result<Vec<Hash>> {
     let path = tile.path();
     let hashes = match store.get(&path)? {
@@ -202,24 +201,12 @@ fn read_tile(store: &impl TileStore, tile: &Tile) -> Result<Vec<Hash>> {
                 level: tile.level,
                 index: tile.index,
                 width: TILE_WIDTH as u16,
-            }
-            .path();
-            let mut covering = vec![full.clone()];
-            covering.extend(store.list(&format!("{full}.p"))?);
-            let mut found = None;
-            for candidate in covering {
-                if let Some(bytes) = store.get(&candidate)? {
-                    let mut hashes = decode_tile(&candidate, &bytes)?;
-                    if hashes.len() >= usize::from(tile.width) {
-                        hashes.truncate(usize::from(tile.width));
-                        found = Some(hashes);
-                        break;
-                    }
+            };
+            read_widened(store, &full.path(), tile.width, decode_tile)?.ok_or_else(|| {
+                Error::Corrupt {
+                    path: path.clone(),
+                    reason: "missing, and no wider tile covers it".to_string(),
                 }
-            }
-            found.ok_or_else(|| Error::Corrupt {
-                path: path.clone(),
-                reason: "missing, and no wider tile covers it".to_string(),
             })?
         }
         None => {
@@ -236,6 +223,40 @@ fn read_tile(store: &impl TileStore, tile: &Tile) -> Result<Vec<Hash>> {
         });
     }
     Ok(hashes)
+}
+
+/// The `width` items of a partial tile or bundle that is gone, whose full one
+/// is at `full`. A writer keeps only the widest partial of a tail, so they
+/// are the first ones of a wider partial or of the full one. Nothing when the
+/// store has none of these.
+///
+/// A writer at work can replace a partial between the listing and the read.
+/// It removes one only after it wrote the tree state that needs the next, so
+/// a look between two equal states has missed nothing.
+pub(crate) fn read_widened<T>(
+    store: &impl TileStore,
+    full: &str,
+    width: u16,
+    decode: impl Fn(&str, &[u8]) -> Result<Vec<T>>,
+) -> Result<Option<Vec<T>>> {
+    let width = usize::from(width);
+    loop {
+        let state = store.get(TREE_STATE)?;
+        let mut covering = store.list(&format!("{full}.p"))?;
+        covering.push(full.to_string());
+        for path in covering {
+            if let Some(bytes) = store.get(&path)? {
+                let mut items = decode(&path, &bytes)?;
+                if items.len() >= width {
+                    items.truncate(width);
+                    return Ok(Some(items));
+                }
+            }
+        }
+        if store.get(TREE_STATE)? == state {
+            return Ok(None);
+        }
+    }
 }
 
 /// Reads the tiles a root or a proof needs, and no tile that has not been

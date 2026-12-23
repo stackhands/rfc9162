@@ -14,8 +14,10 @@ bins=(
     howto_tree
     tutorial
     howto_tiles
+    howto_shared
     howto_pack
     howto_log
+    howto_log_shared
     howto_checkpoint
     howto_sidecar
 )

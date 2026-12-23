@@ -10,7 +10,7 @@ Full rustdoc: [[file:../api/rfc9162_log/index.html][rfc9162-log crate docs]].
 
 | Item | Role |
 |------+------|
-| [[file:../api/rfc9162_log/store/struct.Store.html][Store]] | =open=, =open_split=, =open_trusting= |
+| [[file:../api/rfc9162_log/store/struct.Store.html][Store]] | =open=, =open_split=, =open_trusting=; =open_concurrent=, =open_split_concurrent=, =hold=, =release= for several writers; =put_blob=, =blob= for records longer than an entry |
 | [[file:../api/rfc9162_log/trait.AuthenticatedLog.html][AuthenticatedLog]] | =append=, =find=, =range=, =seal=, =compact=, =recover= |
 | [[file:../api/rfc9162_log/struct.RunManifest.html][RunManifest]] | Entry range, key bounds, run hash, manifest index |
 | [[file:../api/rfc9162_log/struct.Located.html][Located]] | Inclusion path of the entry and (when sealed) its run manifest |

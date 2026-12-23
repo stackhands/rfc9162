@@ -23,6 +23,19 @@ Writers emit v3 run files (=rfc9162-log/run/v3\n=, keys front-coded in blocks of
 =compact= merges live runs into one new run and appends its manifest while leaving replaced manifests in the log, so readers holding older checkpoints can still verify historical proofs.
 =Store::open_split= separates caller entries into one tile store and run files plus manifests into a second store, each with its own size, root, and checkpoint.
 
+** Several writers of one store
+
+=Store::open_concurrent= and =open_split_concurrent= open these layouts for several writers, which take [[file:tiles.org][turns]] at the log.
+A seal is one turn and so is a compaction: the run file is written first and the manifest that names it is appended last, so a writer that dies in between leaves at most a file no manifest names.
+A split store takes the data log first and the index log second, in every writer, so two of them never wait for each other.
+Lookups need no turn; they answer for the log as their writer last saw it.
+
+** Records longer than an entry
+
+An entry holds at most 65,535 bytes.
+=Store::put_blob= stores longer bytes once in the data store under =blob/<sha256>=, and an entry that carries the hash binds them to the tree.
+Store the blob first and append its entry second: whatever happens in between, no entry names bytes that are missing.
+
 ** Recovery from an external trusted checkpoint
 
 =recover= begins from the size and root supplied to =open_trusting=, loads the consistency proof from that trusted head to the current tree, verifies it with =verify_consistency=, and returns how many entries were replayed and how many torn paths were quarantined.

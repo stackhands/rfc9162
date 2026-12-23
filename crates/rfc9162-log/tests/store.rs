@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rfc9162::{hex, leaf_hash, verify_inclusion};
 use rfc9162_log::{AuthenticatedLog, Error, Inclusion, Keys, Store};
+use rfc9162_tiles::layout::TREE_STATE;
 use rfc9162_tiles::{MemoryStore, PosixStore, Reader, TileStore};
 
 /// Keys are the whitespace-separated fields of an entry.
@@ -451,6 +452,54 @@ fn recovery_counts_the_paths_moved_aside() {
         2,
         "{moved:?}"
     );
+}
+
+/// Every file of `memory` apart from the locks, with what it holds.
+fn files(memory: &MemoryStore) -> Vec<(String, Vec<u8>)> {
+    let paths = memory.list("").expect("list").into_iter();
+    paths
+        .filter(|path| !path.ends_with(".lock"))
+        .map(|path| {
+            let bytes = memory.get(&path).expect("get").expect("the file");
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn a_store_that_has_runs_and_no_tree_state_is_refused_and_nothing_is_moved() {
+    let memory = MemoryStore::new();
+    let wait = std::time::Duration::ZERO;
+    // A store without entries has no tree state, and opens.
+    for _ in 0..2 {
+        assert_eq!(
+            Store::open(memory.clone(), fields()).expect("open").size(),
+            0
+        );
+    }
+    let mut store = Store::open(memory.clone(), fields()).expect("open");
+    for i in 0..3 {
+        store.append(&entry(i)).expect("append");
+    }
+    store.seal().expect("seal");
+    drop(store);
+
+    let state = memory.get(TREE_STATE).expect("get").expect("a state");
+    assert!(memory.delete(TREE_STATE).expect("delete"));
+    let before = files(&memory);
+    for refused in [
+        Store::open(memory.clone(), fields()).err(),
+        Store::open_concurrent(memory.clone(), fields(), wait).err(),
+    ] {
+        assert!(
+            matches!(refused, Some(Error::Tampered { what: "tree state" })),
+            "{refused:?}"
+        );
+        assert_eq!(files(&memory), before);
+    }
+    memory.put(TREE_STATE, &state).expect("put");
+    let store = Store::open(memory.clone(), fields()).expect("open");
+    assert_eq!((store.size(), store.live_runs().len()), (4, 1));
 }
 
 /// A memory store whose next put of an entry bundle fails once armed.

@@ -38,18 +38,28 @@
 //! the replaced runs stay in the store and in the tree, and leave the live
 //! set.
 //!
-//! [`Store`] is the one writer and holds the writer locks. [`Index`] answers
-//! lookups at tree sizes and roots a caller trusts, without the locks, which
-//! is how a verifier that holds signed checkpoints reads the log.
+//! [`Store`] is the writer. One from [`Store::open`] holds the writer locks
+//! until it is dropped. Several from [`Store::open_concurrent`], in one
+//! process or more, take turns at the log: an append is a turn, and so are a
+//! seal and a compaction, whose steps no other writer comes between.
+//! [`Index`] answers lookups at tree sizes and roots a caller trusts, without
+//! the locks, which is how a verifier that holds signed checkpoints reads the
+//! log.
+//!
+//! An entry is at most 65535 bytes. Longer bytes go in the data store under
+//! `blob/<hex>`, named by their SHA-256 ([`Store::put_blob`]), and an entry
+//! that carries the hash binds them to the tree.
 
 use std::collections::{BTreeSet, HashMap};
-use std::ops::RangeInclusive;
+use std::ops::{Deref, DerefMut, RangeInclusive};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rfc9162_tiles::bloom::Bloom;
 use rfc9162_tiles::index::{identity, KeyFn};
-use rfc9162_tiles::log::{Reader, Writer};
+use rfc9162_tiles::log::{Reader, TreeState, Writer};
 use rfc9162_tiles::store::TileStore;
+use rfc9162_tiles::turn::SharedStore;
 
 use crate::{AuthenticatedLog, Compaction, Error, Inclusion, Located, Recovery, RunManifest};
 
@@ -66,8 +76,14 @@ pub const RUN_MAGIC_V3: &[u8] = b"rfc9162-log/run/v3\n";
 pub const BLOCK_PAIRS: usize = 64;
 /// First bytes of a run file in format v1, which readers still accept.
 pub const RUN_MAGIC_V1: &[u8] = b"rfc9162-log/run/v1\n";
+const RUNS: &str = "runs";
 const LIVE: &str = "runs/live";
 const BITS_PER_KEY: usize = 10;
+
+/// Where the store keeps the blob whose SHA-256 is `hash`.
+fn blob_path(hash: &[u8; 32]) -> String {
+    format!("blob/{}", rfc9162::hex(hash))
+}
 
 /// Derives the lookup keys of an entry; shared between the writer's sidecars
 /// and the runs. The identity hash is always a key and need not be returned.
@@ -721,6 +737,27 @@ impl Run {
     }
 }
 
+/// The `(key, index)` pairs of the data entries in `range`: the identity hash
+/// of each and the keys the caller derives. A manifest has none.
+fn key_pairs<S: TileStore>(
+    data: &Reader<S>,
+    keys: &Keys,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<(Vec<u8>, u64)>, Error> {
+    let mut pairs = Vec::new();
+    for entry in data.entries(range) {
+        let (index, entry) = entry?;
+        if entry.starts_with(MANIFEST_MAGIC) {
+            continue;
+        }
+        pairs.push((identity(&entry).to_vec(), index));
+        for key in keys(&entry) {
+            pairs.push((key, index));
+        }
+    }
+    Ok(pairs)
+}
+
 /// Whether the runs cover `0..=last` without a gap or an overlap.
 fn contiguous(runs: &[RunManifest]) -> bool {
     let mut next = 0u64;
@@ -733,32 +770,18 @@ fn contiguous(runs: &[RunManifest]) -> bool {
     true
 }
 
-/// The live runs whose manifests sit below `size` in the manifest log: the
-/// replay of `0..size` with replacements applied. `runs/live` is only that
-/// replay's canonical index list: it is never the source of the set. The flag
-/// says the cache bytes differed and must be rewritten.
-fn load_live<S: TileStore>(
-    manifests: &Reader<S>,
-    size: u64,
-    shared: bool,
-) -> Result<(Vec<RunManifest>, bool), Error> {
-    let runs = replay_live(manifests, size, shared)?;
-    let cached = manifests.store().get(LIVE)?;
-    let fresh = live_text(&runs)?;
-    let matches = cached.as_deref() == Some(fresh.as_bytes());
-    Ok((runs, !matches))
-}
-
+/// The live runs at the reader's size of the manifest log: the replay of its
+/// entries with replacements applied, from entry `from` on when `runs` are
+/// the live runs of the entries before that. `runs/live` is only that
+/// replay's canonical index list: it is never the source of the set.
 fn replay_live<S: TileStore>(
     manifests: &Reader<S>,
-    size: u64,
+    mut runs: Vec<RunManifest>,
+    from: u64,
     shared: bool,
 ) -> Result<Vec<RunManifest>, Error> {
-    let mut runs: Vec<RunManifest> = Vec::new();
-    for index in 0..size {
-        let Some(entry) = manifests.get(index)? else {
-            return Err(Error::Tree("entry missing below the tree size"));
-        };
+    for entry in manifests.entries(from..manifests.size()) {
+        let (index, entry) = entry?;
         if !entry.starts_with(MANIFEST_MAGIC) {
             continue;
         }
@@ -790,8 +813,23 @@ fn live_text(runs: &[RunManifest]) -> Result<String, Error> {
     Ok(text)
 }
 
+/// Writes `runs/live` for `runs` when it holds anything else.
 fn save_live(store: &impl TileStore, runs: &[RunManifest]) -> Result<(), Error> {
-    store.put(LIVE, live_text(runs)?.as_bytes())?;
+    let fresh = live_text(runs)?;
+    if store.get(LIVE)?.as_deref() != Some(fresh.as_bytes()) {
+        store.put(LIVE, fresh.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Refuses a shared log that has run files and no tree state. A run is sealed
+/// over entries, which had one, so it is lost, and opening the log would move
+/// every entry aside as the rest of a first append that was cut short.
+fn refuse_lost_state(store: &impl TileStore) -> Result<(), Error> {
+    let sealed = store.list(RUNS)?.iter().any(|path| path != LIVE);
+    if sealed && TreeState::read(store)?.is_none() {
+        return Err(Error::Tampered { what: "tree state" });
+    }
     Ok(())
 }
 
@@ -883,7 +921,7 @@ impl<S: TileStore> Index<S> {
         cache: RunCache,
     ) -> Result<Self, Error> {
         let data = Reader::at(store, size, root, tiles_keys(&keys))?;
-        let (live, _) = load_live(&data, size, true)?;
+        let live = replay_live(&data, Vec::new(), 0, true)?;
         Ok(Self {
             data,
             manifests: None,
@@ -908,7 +946,7 @@ impl<S: TileStore> Index<S> {
     ) -> Result<Self, Error> {
         let data = Reader::at(data_store, data_size, data_root, tiles_keys(&keys))?;
         let manifests = Reader::at(index_store, index_size, index_root, tiles_keys(&keys))?;
-        let (live, _) = load_live(&manifests, index_size, false)?;
+        let live = replay_live(&manifests, Vec::new(), 0, false)?;
         let live = bind_split_runs(&data, data_root, &manifests, live)?;
         Ok(Self {
             data,
@@ -1002,20 +1040,7 @@ impl<S: TileStore> Index<S> {
     /// The `(key, index)` pairs of the data entries after the last sealed one.
     fn tail_pairs(&self) -> Result<Vec<(Vec<u8>, u64)>, Error> {
         let from = self.last_sealed().map_or(0, |last| last + 1);
-        let mut pairs = Vec::new();
-        for index in from..self.data.size() {
-            let Some(entry) = self.data.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
-            if entry.starts_with(MANIFEST_MAGIC) {
-                continue;
-            }
-            pairs.push((identity(&entry).to_vec(), index));
-            for key in (self.keys)(&entry) {
-                pairs.push((key, index));
-            }
-        }
-        Ok(pairs)
+        key_pairs(&self.data, &self.keys, from..self.data.size())
     }
 
     fn require_coverage(&self) -> Result<(), Error> {
@@ -1081,6 +1106,8 @@ pub struct Store<S: TileStore> {
     manifests: Option<Writer<S>>,
     keys: Keys,
     live: Vec<RunManifest>,
+    /// Entries of the manifest log that `live` is the replay of.
+    replayed: u64,
     cache: RunCache,
     trusted: Option<(u64, [u8; 32])>,
 }
@@ -1089,17 +1116,9 @@ impl<S: TileStore> Store<S> {
     /// Opens a shared log on `store` with the writer lock, rebuilding the
     /// live set from the logged manifests when the cache does not match them.
     pub fn open(store: S, keys: Keys) -> Result<Self, Error> {
+        refuse_lost_state(&store)?;
         let data = Writer::open(store, tiles_keys(&keys))?;
-        let mut this = Self {
-            data,
-            manifests: None,
-            keys,
-            live: Vec::new(),
-            cache: Arc::default(),
-            trusted: None,
-        };
-        this.reload_live()?;
-        Ok(this)
+        Self::with_writers(data, None, keys)
     }
 
     /// Opens a split log: entries go to `data`, run files and manifests to
@@ -1107,16 +1126,116 @@ impl<S: TileStore> Store<S> {
     pub fn open_split(data: S, index: S, keys: Keys) -> Result<Self, Error> {
         let data = Writer::open(data, tiles_keys(&keys))?;
         let manifests = Writer::open(index, tiles_keys(&keys))?;
+        Self::with_writers(data, Some(manifests), keys)
+    }
+
+    /// Opens a shared log on `store` as one of several writers, in this
+    /// process or in others, each with the same `keys`. Every operation that
+    /// changes the log waits up to `wait` for a turn at it, catches up with
+    /// what the other writers did, and gives the log back when it is done, or
+    /// after [`release`](Self::release) when [`hold`](Self::hold) came first.
+    /// `Error::Tiles` when the turn does not come in time, as while a writer
+    /// from [`open`](Self::open) is there.
+    ///
+    /// Lookups, [`size`](Self::size) and [`root`](Self::root) answer for the
+    /// log as this writer last saw it, in its last turn. A writer that dies in
+    /// a turn keeps nobody waiting: the next one repairs what it left
+    /// ([`Writer::open_shared`]). The layout is the one of
+    /// [`open`](Self::open); [`open_split_concurrent`](Self::open_split_concurrent)
+    /// opens the split one.
+    pub fn open_concurrent(store: S, keys: Keys, wait: Duration) -> Result<Self, Error>
+    where
+        S: SharedStore,
+    {
+        refuse_lost_state(&store)?;
+        let data = Writer::open_shared(store, tiles_keys(&keys), wait)?;
+        Self::with_writers(data, None, keys)
+    }
+
+    /// Opens a split log as one of several writers. Where a change needs both
+    /// logs, a seal for one, it waits for the data log first and then for the
+    /// index log, up to `wait` for each. See
+    /// [`open_concurrent`](Self::open_concurrent).
+    pub fn open_split_concurrent(
+        data: S,
+        index: S,
+        keys: Keys,
+        wait: Duration,
+    ) -> Result<Self, Error>
+    where
+        S: SharedStore,
+    {
+        let data = Writer::open_shared(data, tiles_keys(&keys), wait)?;
+        let manifests = Writer::open_shared(index, tiles_keys(&keys), wait)?;
+        Self::with_writers(data, Some(manifests), keys)
+    }
+
+    fn with_writers(
+        data: Writer<S>,
+        manifests: Option<Writer<S>>,
+        keys: Keys,
+    ) -> Result<Self, Error> {
         let mut this = Self {
             data,
-            manifests: Some(manifests),
+            manifests,
             keys,
             live: Vec::new(),
+            replayed: 0,
             cache: Arc::default(),
             trusted: None,
         };
+        let held = this.held();
+        this.hold_writers()?;
         this.reload_live()?;
+        if !held {
+            this.release();
+        }
         Ok(this)
+    }
+
+    /// Takes the log, both logs when split, for several changes in a row, up
+    /// to [`release`](Self::release) or drop, after catching up with the
+    /// other writers. What the store answers meanwhile is the log of every
+    /// writer, and a checkpoint signed through [`writer`](Self::writer)
+    /// covers it. A store that holds the log already, as one from
+    /// [`open`](Self::open) always does, catches up with a change of its own
+    /// that failed, which can be in the log or not ([`Writer::hold`]).
+    pub fn hold(&mut self) -> Result<(), Error> {
+        let held = self.held();
+        let caught_up = self.hold_writers().and_then(|()| self.follow_live());
+        if caught_up.is_err() && !held {
+            self.release();
+        }
+        caught_up
+    }
+
+    fn hold_writers(&mut self) -> Result<(), Error> {
+        self.data.hold()?;
+        if let Some(manifests) = &mut self.manifests {
+            manifests.hold()?;
+        }
+        Ok(())
+    }
+
+    fn held(&self) -> bool {
+        self.data.held() && self.manifests.as_ref().is_none_or(Writer::held)
+    }
+
+    /// Gives the log to the next writer. Nothing to do for a store that does
+    /// not hold it, or that holds it from open to drop.
+    pub fn release(&mut self) {
+        if let Some(manifests) = &mut self.manifests {
+            manifests.release();
+        }
+        self.data.release();
+    }
+
+    /// The store for one change, held until the change is over, or for longer
+    /// when it was held before.
+    fn turn(&mut self) -> Result<Turn<'_, S>, Error> {
+        let held = self.held();
+        self.hold()?;
+        Ok(Turn { store: self, held })
     }
 
     /// Like [`Store::open`], trusting `root` as the root at `size`: what
@@ -1129,7 +1248,9 @@ impl<S: TileStore> Store<S> {
         Ok(this)
     }
 
-    /// The runs a lookup goes through, oldest first.
+    /// The runs a lookup goes through, oldest first. One of several writers
+    /// learns of the runs of the others when it seals, compacts or takes a
+    /// [`hold`](Self::hold), not in an append.
     #[must_use]
     pub fn live_runs(&self) -> &[RunManifest] {
         &self.live
@@ -1188,6 +1309,36 @@ impl<S: TileStore> Store<S> {
         }
     }
 
+    /// Stores `bytes` in the data store under their SHA-256, unless they are
+    /// there already, and returns it. This is where bytes too long for an
+    /// entry go: once the blob is stored, append an entry that carries the
+    /// hash. An entry never names a blob the store lacks when they are
+    /// written in that order. A torn or substituted blob is replaced, and
+    /// success means the store read back bytes of that hash.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<[u8; 32], Error> {
+        let hash = identity(bytes);
+        let store = self.data.store();
+        let at = blob_path(&hash);
+        let intact = |found: Option<Vec<u8>>| found.is_some_and(|found| identity(&found) == hash);
+        if !intact(store.get(&at)?) {
+            store.put(&at, bytes)?;
+            if !intact(store.get(&at)?) {
+                return Err(Error::Tampered { what: "blob" });
+            }
+        }
+        Ok(hash)
+    }
+
+    /// The bytes of the blob whose SHA-256 is `hash`, checked against it, or
+    /// nothing when the store lacks it.
+    pub fn blob(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        match self.data.store().get(&blob_path(hash))? {
+            Some(bytes) if identity(&bytes) == *hash => Ok(Some(bytes)),
+            Some(_) => Err(Error::Tampered { what: "blob" }),
+            None => Ok(None),
+        }
+    }
+
     /// Appends entries in order and returns their index range; the batch is
     /// written once. Nothing is written when an entry starts with the
     /// manifest magic or is over the tiles entry length.
@@ -1204,23 +1355,46 @@ impl<S: TileStore> Store<S> {
         Ok(self.data.append_batch(entries)?)
     }
 
+    /// Reads the live set from the whole manifest log, and checks the file of
+    /// every run in it.
     fn reload_live(&mut self) -> Result<(), Error> {
-        let shared = self.manifests.is_none();
+        (self.live, self.replayed) = self.replay(Vec::new(), 0)?;
+        save_live(self.manifest_store(), &self.live)?;
+        self.repair_runs(&self.live)
+    }
+
+    /// Reads what the manifest log gained since the live set was read, and
+    /// checks the files of the runs that are new to it.
+    fn follow_live(&mut self) -> Result<(), Error> {
+        if self.replayed == self.manifest_writer().size() {
+            return Ok(());
+        }
+        let (live, replayed) = self.replay(self.live.clone(), self.replayed)?;
+        let known = std::mem::replace(&mut self.live, live);
+        self.replayed = replayed;
+        if self.live == known {
+            return Ok(());
+        }
+        save_live(self.manifest_store(), &self.live)?;
+        self.repair_runs(self.live.iter().filter(|run| !known.contains(run)))
+    }
+
+    /// The live set of the manifest log and the entries it stands for, given
+    /// `runs`, that of the first `from` entries.
+    fn replay(&self, runs: Vec<RunManifest>, from: u64) -> Result<(Vec<RunManifest>, u64), Error> {
+        let manifests = self.manifest_reader()?;
+        let live = replay_live(&manifests, runs, from, self.manifests.is_none())?;
+        Ok((live, manifests.size()))
+    }
+
+    fn manifest_reader(&self) -> Result<Reader<&S>, Error> {
         let writer = self.manifest_writer();
-        let reader = Reader::at(
+        Ok(Reader::at(
             writer.store(),
             writer.size(),
             writer.root(),
             tiles_keys(&self.keys),
-        )?;
-        let (live, rebuilt) = load_live(&reader, writer.size(), shared)?;
-        drop(reader);
-        self.live = live;
-        if rebuilt {
-            save_live(self.manifest_store(), &self.live)?;
-        }
-        self.repair_live_runs()?;
-        Ok(())
+        )?)
     }
 
     fn log_run(
@@ -1293,10 +1467,11 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
     }
 
     fn seal(&mut self) -> Result<RunManifest, Error> {
-        let index = self.index()?;
+        let mut turn = self.turn()?;
+        let index = turn.index()?;
         index.require_coverage()?;
         let lo = index.last_sealed().map_or(0, |last| last + 1);
-        let size = self.data.size();
+        let size = turn.data.size();
         if lo >= size {
             return Err(Error::Tree("nothing to seal"));
         }
@@ -1309,13 +1484,14 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
         }
         pairs.sort();
         pairs.dedup();
-        let run = self.log_run(lo..=size - 1, pairs, Vec::new())?;
-        self.reload_live()?;
+        let run = turn.log_run(lo..=size - 1, pairs, Vec::new())?;
+        turn.reload_live()?;
         Ok(run)
     }
 
     fn compact(&mut self) -> Result<Compaction, Error> {
-        let index = self.index()?;
+        let mut turn = self.turn()?;
+        let index = turn.index()?;
         index.require_coverage()?;
         let live = index.live_runs().to_vec();
         if live.len() < 2 {
@@ -1333,11 +1509,11 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
             );
         }
         drop(index);
-        let run = self.log_run(lo..=hi, merged.into_iter().collect(), replaced.clone())?;
+        let run = turn.log_run(lo..=hi, merged.into_iter().collect(), replaced.clone())?;
         let written = run
             .manifest_index
             .ok_or(Error::Tree("logged run has no manifest index"))?;
-        self.reload_live()?;
+        turn.reload_live()?;
         Ok(Compaction { replaced, written })
     }
 
@@ -1345,14 +1521,15 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
         let (checkpoint_size, checkpoint_root) = self
             .trusted
             .ok_or(Error::Tree("no trusted checkpoint to recover from"))?;
-        let size = self.data.size();
+        let mut turn = self.turn()?;
+        let size = turn.data.size();
         if checkpoint_size > size {
             return Err(Error::Tampered { what: "tree state" });
         }
         let consistency = if checkpoint_size == 0 {
             Vec::new()
         } else {
-            self.index()?
+            turn.index()?
                 .reader()
                 .consistency(checkpoint_size)?
                 .ok_or(Error::Tree("no consistency path from the checkpoint"))?
@@ -1365,14 +1542,14 @@ impl<S: TileStore> AuthenticatedLog for Store<S> {
                 old_size,
                 &rfc9162::hex(&checkpoint_root),
                 new_size,
-                &rfc9162::hex(&self.data.root()),
+                &rfc9162::hex(&turn.data.root()),
                 &consistency,
             )
         {
             return Err(Error::Tampered { what: "tree state" });
         }
-        self.reload_live()?;
-        let (quarantined, _) = self.data.quarantined();
+        turn.reload_live()?;
+        let (quarantined, _) = turn.data.quarantined();
         Ok(Recovery {
             checkpoint_size,
             replayed: size - checkpoint_size,
@@ -1392,16 +1569,11 @@ impl<S: TileStore> Store<S> {
         other_hash: Option<[u8; 32]>,
     ) -> Result<(Option<RunManifest>, bool), Error> {
         let shared = self.manifests.is_none();
-        let writer = self.manifest_writer();
-        let size = writer.size();
-        let root = writer.root();
-        let reader = Reader::at(writer.store(), size, root, tiles_keys(&self.keys))?;
+        let manifests = self.manifest_reader()?;
         let mut same = None;
         let mut other = false;
-        for index in 0..size {
-            let Some(entry) = reader.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
+        for entry in manifests.entries(0..manifests.size()) {
+            let (index, entry) = entry?;
             if !entry.starts_with(MANIFEST_MAGIC) {
                 continue;
             }
@@ -1427,30 +1599,24 @@ impl<S: TileStore> Store<S> {
             self.data.root(),
             tiles_keys(&self.keys),
         )?;
-        let mut pairs = Vec::new();
-        for index in *entries.start()..=*entries.end() {
-            let Some(entry) = data.get(index)? else {
-                return Err(Error::Tree("entry missing below the tree size"));
-            };
-            if entry.starts_with(MANIFEST_MAGIC) {
-                continue;
-            }
-            pairs.push((identity(&entry).to_vec(), index));
-            for key in (self.keys)(&entry) {
-                pairs.push((key, index));
-            }
+        if *entries.end() >= data.size() {
+            return Err(Error::Tree("entry missing below the tree size"));
         }
+        let mut pairs = key_pairs(&data, &self.keys, *entries.start()..entries.end() + 1)?;
         pairs.sort();
         pairs.dedup();
         Run::encode_blocks(entries, &pairs)
     }
 
-    /// Rewrites a live run file that is missing or whose bytes are not the
-    /// manifest hash, when the data entries still encode to that hash. A hash
-    /// the entries do not reproduce is tampering, not a torn write.
-    fn repair_live_runs(&mut self) -> Result<(), Error> {
-        let runs = self.live.clone();
-        for run in &runs {
+    /// Rewrites the file of a run in `runs` that is missing or whose bytes
+    /// are not the manifest hash, when the data entries still encode to that
+    /// hash. A hash the entries do not reproduce is tampering, not a torn
+    /// write.
+    fn repair_runs<'a>(
+        &self,
+        runs: impl IntoIterator<Item = &'a RunManifest>,
+    ) -> Result<(), Error> {
+        for run in runs {
             let path = run_path(&run.entries);
             let intact = match self.manifest_store().get(&path)? {
                 Some(bytes) => identity(&bytes) == run.run_hash,
@@ -1466,6 +1632,35 @@ impl<S: TileStore> Store<S> {
             self.manifest_store().put(&path, &bytes)?;
         }
         Ok(())
+    }
+}
+
+/// One change of a [`Store`] that holds the log, which it gives back with the
+/// change, however that ends, unless it held the log before.
+struct Turn<'a, S: TileStore> {
+    store: &'a mut Store<S>,
+    held: bool,
+}
+
+impl<S: TileStore> Drop for Turn<'_, S> {
+    fn drop(&mut self) {
+        if !self.held {
+            self.store.release();
+        }
+    }
+}
+
+impl<S: TileStore> Deref for Turn<'_, S> {
+    type Target = Store<S>;
+
+    fn deref(&self) -> &Store<S> {
+        self.store
+    }
+}
+
+impl<S: TileStore> DerefMut for Turn<'_, S> {
+    fn deref_mut(&mut self) -> &mut Store<S> {
+        self.store
     }
 }
 

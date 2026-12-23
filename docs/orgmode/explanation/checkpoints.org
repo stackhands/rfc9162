@@ -30,6 +30,7 @@ For a log key (type byte =0x01=), the key id is the first four bytes of =SHA-256
 #+end_src
 
 =Writer::checkpoint= holds =.state/publish.lock= and refuses to sign a size smaller than an already-published checkpoint.
+One of several writers signs the tree it saw in its last turn; between =hold= and =release= that is the tree over the entries of all of them.
 
 ** Witness cosignatures
 

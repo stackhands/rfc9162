@@ -60,6 +60,39 @@ Output:
    :language: text
 #+end_export
 
+** Share a store between writers
+
+=open_concurrent= opens the store for several writers, in one process or in many.
+Each append, seal, and compaction waits for its turn at the log, for at most the time given; =hold= and =release= put several of them into one turn.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_log_shared.rs
+   :language: rust
+   :start-after: // ANCHOR: concurrent
+   :end-before: // ANCHOR_END: concurrent
+   :dedent:
+#+end_export
+
+** Log a record that is too long for an entry
+
+=put_blob= stores the bytes under their SHA-256 beside the log, once however often they are given, and the entry carries the hash.
+=blob= returns the bytes only when they still have that hash.
+
+#+begin_export rst
+.. literalinclude:: ../../examples/src/bin/howto_log_shared.rs
+   :language: rust
+   :start-after: // ANCHOR: blob
+   :end-before: // ANCHOR_END: blob
+   :dedent:
+#+end_export
+
+Output of both:
+
+#+begin_export rst
+.. literalinclude:: ../../output/howto_log_shared.txt
+   :language: text
+#+end_export
+
 ** Record a directory with Sidecar
 
 =Sidecar::put= stores content-addressed bytes under =blob/<sha256>= and appends a JSON change entry.

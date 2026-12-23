@@ -22,6 +22,9 @@ pub const TREE_STATE: &str = ".state/treeState";
 pub const TREE_STATE_LOCK: &str = ".state/treeState.lock";
 /// Store path of the checkpoint lock.
 pub const PUBLISH_LOCK: &str = ".state/publish.lock";
+/// Store path of the file whose kernel lock is a turn at a directory store.
+/// The file is empty and stays.
+pub const TURN: &str = ".state/turn";
 /// Store path of the signed checkpoint.
 pub const CHECKPOINT: &str = "checkpoint";
 /// Store path of the manifest over the sealed bundles.

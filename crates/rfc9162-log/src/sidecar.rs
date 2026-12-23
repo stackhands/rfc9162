@@ -101,10 +101,6 @@ pub fn sidecar_keys() -> Keys {
     })
 }
 
-fn blob_path(hex: &str) -> String {
-    format!("blob/{hex}")
-}
-
 fn check_path(path: &str) -> Result<(), Error> {
     if path.is_empty()
         || path.starts_with('/')
@@ -160,14 +156,12 @@ impl<S: TileStore> Sidecar<S> {
         meta: BTreeMap<String, String>,
     ) -> Result<u64, Error> {
         check_path(path)?;
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        let hex = rfc9162::hex(&digest);
-        self.store_blob(&hex, bytes)?;
+        let hash = self.log.put_blob(bytes)?;
         let change = Change {
             sidecar: 1,
             op: Op::Put,
             path: path.to_string(),
-            blob: Some(hex),
+            blob: Some(rfc9162::hex(&hash)),
             size: Some(bytes.len() as u64),
             origin: None,
             note: None,
@@ -197,42 +191,13 @@ impl<S: TileStore> Sidecar<S> {
         self.log.append(&line)
     }
 
-    /// Stores `bytes` at `blob/<hex>` unless that object already hashes to `hex`.
-    /// A torn or substituted body is replaced. Ok means a read-back hashed to `hex`.
-    fn store_blob(&self, hex: &str, bytes: &[u8]) -> Result<(), Error> {
-        let store = self.log.writer().store();
-        let at = blob_path(hex);
-        let intact = match store.get(&at)? {
-            Some(existing) => {
-                let digest: [u8; 32] = Sha256::digest(&existing).into();
-                rfc9162::hex(&digest) == hex
-            }
-            None => false,
-        };
-        if !intact {
-            store.put(&at, bytes)?;
-            let Some(written) = store.get(&at)? else {
-                return Err(Error::Tampered { what: "blob" });
-            };
-            let digest: [u8; 32] = Sha256::digest(&written).into();
-            if rfc9162::hex(&digest) != hex {
-                return Err(Error::Tampered { what: "blob" });
-            }
-        }
-        Ok(())
-    }
-
     /// The bytes of the blob `hex` names, checked against the hash, or
     /// nothing when the store lacks it.
     pub fn blob(&self, hex: &str) -> Result<Option<Vec<u8>>, Error> {
-        let Some(bytes) = self.log.writer().store().get(&blob_path(hex))? else {
-            return Ok(None);
-        };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        if rfc9162::hex(&digest) != hex {
-            return Err(Error::Tampered { what: "blob" });
+        match rfc9162::from_hex(hex) {
+            Some(hash) => self.log.blob(&hash),
+            None => Ok(None),
         }
-        Ok(Some(bytes))
     }
 
     /// The change at log index `index`, or nothing when the entry is a run
@@ -496,11 +461,8 @@ impl<S: TileStore> Sidecar<S> {
         let held = self.tree_at(self.log.size())?;
         let mut synced = Synced::default();
         let mut lines = Vec::new();
-        let store_blobs = |this: &Self, hex: &str, bytes: &[u8]| -> Result<(), Error> {
-            this.store_blob(hex, bytes)
-        };
         let mut seen = std::collections::BTreeSet::new();
-        let this = &*self;
+        let log = &self.log;
         let mut record = |path: String, bytes: Vec<u8>| -> Result<(), Error> {
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             let hex = rfc9162::hex(&digest);
@@ -513,7 +475,7 @@ impl<S: TileStore> Sidecar<S> {
                 Some(_) => synced.changed.push(path.clone()),
                 None => synced.added.push(path.clone()),
             }
-            store_blobs(this, &hex, &bytes)?;
+            log.put_blob(&bytes)?;
             let change = Change {
                 sidecar: 1,
                 op: Op::Put,
