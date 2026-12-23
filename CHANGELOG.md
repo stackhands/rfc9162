@@ -5,6 +5,50 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.15.0 (2026-12-23)
+
+### Features
+
+- `Reader::entries` walks a range of entries and reads each bundle once.
+  The replay of the run manifests, a seal, a lookup in the unsealed tail and the repair of a run file use it, where they read and decoded a whole bundle for every entry.
+- `Store::put_blob` stores bytes that are too long for an entry in the data store under `blob/<sha256>`, once per content, and `Store::blob` returns them only when they still have that hash.
+  An entry that carries the hash binds them to the tree.
+  `Sidecar` keeps its file bytes through the same two functions, in the place where it kept them before.
+  `Sidecar::blob` answers a name that is not a SHA-256 in hexadecimal with `None` and does not look for a file of that name.
+- `Writer::open_shared` and `Store::open_concurrent` open a log as one of several writers, in one process or in many, over a `PosixStore`, a `PackStore` or a `MemoryStore`.
+  Each append, seal and compaction waits for a turn at the log, catches up with what the other writers did and gives the log back; `hold` and `release` put several changes into one turn.
+  A turn is a kernel lock (`flock`), so it ends with its process: when a writer was killed in the middle of an append, the next one on that machine removes the lock it left, moves aside what the tree state does not cover and goes on.
+  A lock that a writer left on another machine, or before a restart, is respected until somebody removes it.
+  `Writer::open` and `Store::open` keep the lock from open to drop as before, and shared writers and an exclusive one exclude each other.
+  A store of your own takes part by implementing `SharedStore`.
+  Windows and Solaris have no such lock: for a log in files, `Writer::open_shared` and `Store::open_concurrent` return an `Unsupported` I/O error there.
+  `rfc9162-tiles` depends on `rustix` on Unix for the lock; `rfc9162-log` already did.
+
+### Fixes
+
+- A log opens again after a crash between the manifest and the tree state of an append that sealed a bundle.
+  The manifest then has a row for a bundle that is not in the tree, whose sidecar the open quarantines; since 0.14.2 the row was checked against that sidecar before it was dropped, and every open failed with `manifest row has no sidecar`.
+- A log that lost its `.state/treeState`, or has one from before its published checkpoint, is refused, and so is a store with sealed runs and no tree state.
+  Open took the entries for the rest of an append that was cut short and moved them to `.state/torn-<utc>`, and a writer could go on at an older size or at 0.
+- A pack on a network file system is read again after another machine compacted it, also when the new file has the number of the old one.
+  Readers and writers told the two apart by that number, which a server gives to a new file once the old one is deleted.
+- A pack opens again after a record that did not fit on the disk.
+  The next record of the same writer went over the head of the one that was cut short and left the rest of it behind, and with more than 64 KiB left every open failed with `pack record fails its digest`.
+  A writer whose write or sync failed now reads the end of the pack again before its next change, and cuts off what is not whole.
+- A reader at an older tree no longer takes the tail for corrupt while a writer appends.
+  The partial tile or bundle it had found could be replaced by a wider one before the read, which failed with `missing, and no wider tile covers it`; the reader now looks again when the tree state moved meanwhile.
+- A writer whose append, seal or compaction failed with an I/O error reads the log again before its next change.
+  Such a change can be in the log all the same; the writer went on from the tree it had before, gave the same indexes out again and replaced entries that a reader may have seen.
+- The crates build with Rust 1.85 again, the version they state, when the versions of the lock file are used, as by `cargo install rfc9162-log --locked`.
+  The lock file held `sha2` 0.11.3, which needs Rust 1.88; it holds 0.11.0 now, and CI runs the suite with Rust 1.85 as well.
+- Two torn tails that are quarantined within one second go to directories of their own, `.state/torn-<utc>` and `.state/torn-<utc>-1`.
+  The second one replaced files of the first.
+
+### Documentation
+
+- The crate READMEs link to the guide's Org pages; the pages they named are gone.
+
+
 ## 0.14.5 (2026-12-23)
 
 ### Fixes

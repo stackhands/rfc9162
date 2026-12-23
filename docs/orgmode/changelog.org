@@ -7,6 +7,20 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.15.0 (2026-12-23)
+
+- *Features:* Several writers append to one log in turns: =Writer::open_shared= and =Store::open_concurrent= (=Store::open_split_concurrent= for a data and an index store) over a =PosixStore=, a =PackStore= or a =MemoryStore=, with =hold= and =release= for several changes in one turn and =SharedStore= for a store of your own. A turn is a kernel lock that ends with its process; Windows and Solaris have none, so a log in files has one writer at a time there. Added =Store::put_blob= and =Store::blob= for records longer than an entry, stored under their SHA-256, and =Reader::entries=, which walks a range of entries and reads each bundle once.
+- *Fixes that refuse a log accepted before:* A log that lost its =.state/treeState=, or has one from before its published checkpoint, is refused, and so is a store with sealed runs and no tree state. Open moved the entries aside, and a writer could go on at an older size or at 0.
+- *Other fixes:* A log opens again after a crash between the manifest and the tree state of an append that sealed a bundle, and a pack after a record that did not fit on the disk. A writer reads the log again after an append, a seal or a compaction that failed with an I/O error. A reader at an older tree keeps it while a writer widens the tail. A pack on a network file system is read again after another machine compacted it. Two torn tails of one second go to directories of their own. The versions of the lock file build with Rust 1.85 again.
+
+** 0.14.5 (2026-12-23)
+
+- *Fixes:* The crates compile on Windows with a stable compiler again, and =PosixStore= and =PackStore= write there: the pack store called functions of the standard library that only nightly compilers have, and both stores opened a directory in a way that Windows refuses. A writer of a shared pack waits for its lock also while the holder removes it.
+
+** 0.14.2 - 0.14.4 (2026-12-19)
+
+- *Fixes:* Hardened the verification of logs, packs, checkpoints and sidecars against forged or truncated input (=Ledger::find=, =Sidecar::found=, =include_checkpoint=, the bounds of pack records and of the pack index), removed =unwrap= and =expect= from production code, and repaired how the =publish= workflow packages the crates.
+
 ** 0.14.1 (2026-12-17)
 
 - *Fixes:* Pin =rust-toolchain= to =1.97.1= in =release.yml= and =publish.yml= so static musl targets match =rust-toolchain.toml=, and attach SLSA build provenance attestations to the static =rfc9162-sidecar= release binaries and =SHA256SUMS=.
