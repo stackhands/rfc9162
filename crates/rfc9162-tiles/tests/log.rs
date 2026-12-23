@@ -9,7 +9,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use rfc9162::leaf_hash;
 use rfc9162_tiles::index::{identity, no_keys, Manifest};
-use rfc9162_tiles::layout::{TREE_STATE, TREE_STATE_LOCK};
+use rfc9162_tiles::layout::{CHECKPOINT, TREE_STATE, TREE_STATE_LOCK};
 use rfc9162_tiles::log::TreeState;
 use rfc9162_tiles::{
     Error, MemoryStore, PosixStore, Reader, SharedStore, Signer, StoreTurn, TileStore, Writer,
@@ -253,6 +253,78 @@ fn tiles_without_a_tree_state_are_all_torn() {
     assert_eq!(writer.size(), 0);
     assert_eq!(writer.quarantined().0.len(), 2);
     assert!(store.list("tile").unwrap().is_empty());
+}
+
+/// The files of a log, apart from the locks, with what they hold.
+fn files(store: &MemoryStore) -> Vec<(String, Vec<u8>)> {
+    let paths = store.list("").unwrap().into_iter();
+    paths
+        .filter(|path| !path.ends_with(".lock"))
+        .map(|path| {
+            let bytes = store.get(&path).unwrap().unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// A checkpoint says that the entries it covers were in the log. Without a
+/// tree state that covers them they are not the rest of a first append.
+#[test]
+fn a_tree_state_behind_the_published_checkpoint_is_refused_and_nothing_is_moved() {
+    let origin = "example.org/log";
+    let signer = Signer::new(origin, SigningKey::from_bytes(&[5u8; 32])).unwrap();
+    let store = MemoryStore::new();
+    let mut writer = Writer::open(store.clone(), no_keys()).unwrap();
+    writer.append_batch(entries(0..200)).unwrap();
+    let older = store.get(TREE_STATE).unwrap().unwrap();
+    writer.append_batch(entries(200..300)).unwrap();
+    writer.checkpoint(&signer, origin).unwrap();
+    drop(writer);
+
+    let whole = files(&store);
+    for state in [None, Some(older)] {
+        match &state {
+            None => assert!(store.delete(TREE_STATE).unwrap()),
+            Some(older) => store.put(TREE_STATE, older).unwrap(),
+        }
+        let before = files(&store);
+        for refused in [
+            Writer::open(store.clone(), no_keys()).err(),
+            Writer::open_shared(store.clone(), no_keys(), Duration::ZERO).err(),
+        ] {
+            match refused {
+                Some(Error::Corrupt { path, reason }) => {
+                    assert_eq!(path, TREE_STATE);
+                    assert!(reason.contains("a checkpoint for 300"), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(files(&store), before);
+        }
+    }
+    for (path, bytes) in &whole {
+        store.put(path, bytes).unwrap();
+    }
+    assert_eq!(Writer::open(store, no_keys()).unwrap().size(), 300);
+}
+
+/// A checkpoint of the empty log covers nothing, and neither does a file that
+/// is no checkpoint.
+#[test]
+fn a_first_append_that_was_cut_short_is_moved_aside_whatever_was_signed_before() {
+    let origin = "example.org/log";
+    let signer = Signer::new(origin, SigningKey::from_bytes(&[5u8; 32])).unwrap();
+    let store = MemoryStore::new();
+    let writer = Writer::open(store.clone(), no_keys()).unwrap();
+    writer.checkpoint(&signer, origin).unwrap();
+    drop(writer);
+    let empty = store.get(CHECKPOINT).unwrap().unwrap();
+    for checkpoint in [&empty[..], b"no checkpoint", b"\xff"] {
+        store.put(CHECKPOINT, checkpoint).unwrap();
+        store.put("tile/entries/000.p/1", b"torn").unwrap();
+        let writer = Writer::open(store.clone(), no_keys()).unwrap();
+        assert_eq!(writer.quarantined().0, ["tile/entries/000.p/1"]);
+    }
 }
 
 /// A store that fails once: it does not make the change, or makes it and says

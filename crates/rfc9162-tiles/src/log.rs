@@ -6,7 +6,9 @@
 //! index sidecars, the manifest, then `.state/treeState` last, every file
 //! whole or not at all. On open the writer moves anything the tree state does
 //! not cover to `.state/torn-<utc>` and never adopts it silently, and rebuilds
-//! a sidecar or manifest row a sealed bundle lacks.
+//! a sidecar or manifest row a sealed bundle lacks. A log whose published
+//! checkpoint covers more than its tree state is refused instead: its tree
+//! state is lost or older than the log.
 //!
 //! One writer changes the log at a time. A writer from [`Writer::open`] is
 //! the only one from open to drop. Writers from [`Writer::open_shared`], in
@@ -825,7 +827,9 @@ fn covered_indexed(index: u64, width: u16, full: u64, partial_width: u16) -> boo
 }
 
 /// Moves every path under `tile/` that the tree of `size` does not cover to
-/// `.state/torn-<utc>/`, returning the paths moved and that directory.
+/// `.state/torn-<utc>/`, returning the paths moved and that directory. An
+/// append publishes nothing before its tree state, so entries a checkpoint
+/// covers are not the tail of one that was cut short, and stay where they are.
 fn quarantine(store: &impl TileStore, size: u64) -> Result<(Vec<String>, Option<String>)> {
     let layout = Layout::new(size);
     let torn: Vec<String> = store
@@ -836,11 +840,28 @@ fn quarantine(store: &impl TileStore, size: u64) -> Result<(Vec<String>, Option<
     if torn.is_empty() {
         return Ok((Vec::new(), None));
     }
+    if let Some(published) = published_size(store)?.filter(|published| *published > size) {
+        return Err(Error::Corrupt {
+            path: TREE_STATE.to_string(),
+            reason: format!("covers {size} entries, and a checkpoint for {published} is published"),
+        });
+    }
     let dir = torn_dir(store)?;
     for path in &torn {
         store.rename(path, &format!("{dir}/{path}"))?;
     }
     Ok((torn, Some(dir)))
+}
+
+/// Entries of the tree the store's checkpoint is for; nothing when there is no
+/// checkpoint, or something else in its place.
+fn published_size(store: &impl TileStore) -> Result<Option<u64>> {
+    Ok(store
+        .get(CHECKPOINT)?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| Note::parse(&text).ok())
+        .and_then(|note| Checkpoint::parse(&note.text).ok())
+        .map(|checkpoint| checkpoint.size))
 }
 
 /// `.state/torn-<utc>`, with a number after it when tails were already moved

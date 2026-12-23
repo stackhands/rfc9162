@@ -57,7 +57,7 @@ use std::time::Duration;
 
 use rfc9162_tiles::bloom::Bloom;
 use rfc9162_tiles::index::{identity, KeyFn};
-use rfc9162_tiles::log::{Reader, Writer};
+use rfc9162_tiles::log::{Reader, TreeState, Writer};
 use rfc9162_tiles::store::TileStore;
 use rfc9162_tiles::turn::SharedStore;
 
@@ -76,6 +76,7 @@ pub const RUN_MAGIC_V3: &[u8] = b"rfc9162-log/run/v3\n";
 pub const BLOCK_PAIRS: usize = 64;
 /// First bytes of a run file in format v1, which readers still accept.
 pub const RUN_MAGIC_V1: &[u8] = b"rfc9162-log/run/v1\n";
+const RUNS: &str = "runs";
 const LIVE: &str = "runs/live";
 const BITS_PER_KEY: usize = 10;
 
@@ -821,6 +822,17 @@ fn save_live(store: &impl TileStore, runs: &[RunManifest]) -> Result<(), Error> 
     Ok(())
 }
 
+/// Refuses a shared log that has run files and no tree state. A run is sealed
+/// over entries, which had one, so it is lost, and opening the log would move
+/// every entry aside as the rest of a first append that was cut short.
+fn refuse_lost_state(store: &impl TileStore) -> Result<(), Error> {
+    let sealed = store.list(RUNS)?.iter().any(|path| path != LIVE);
+    if sealed && TreeState::read(store)?.is_none() {
+        return Err(Error::Tampered { what: "tree state" });
+    }
+    Ok(())
+}
+
 /// Prefix of `live` whose entries sit in the opened data tree and whose
 /// manifest names that tree's root at the size it recorded. A run past the
 /// opened tree is not usable. A run inside it that does not prove its
@@ -1104,6 +1116,7 @@ impl<S: TileStore> Store<S> {
     /// Opens a shared log on `store` with the writer lock, rebuilding the
     /// live set from the logged manifests when the cache does not match them.
     pub fn open(store: S, keys: Keys) -> Result<Self, Error> {
+        refuse_lost_state(&store)?;
         let data = Writer::open(store, tiles_keys(&keys))?;
         Self::with_writers(data, None, keys)
     }
@@ -1134,6 +1147,7 @@ impl<S: TileStore> Store<S> {
     where
         S: SharedStore,
     {
+        refuse_lost_state(&store)?;
         let data = Writer::open_shared(store, tiles_keys(&keys), wait)?;
         Self::with_writers(data, None, keys)
     }
