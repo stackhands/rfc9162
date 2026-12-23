@@ -7,6 +7,14 @@
 Versions follow semver at =0.x=: a minor bump adds features, a patch fixes bugs.
 All three crates (=rfc9162=, =rfc9162-tiles=, =rfc9162-log=) release together at the workspace version.
 
+** 0.16.0 (2026-12-23)
+
+- *Features:* =TreeState::recover= rebuilds a lost tree state from the entries and the tiles. =PackStore::set_read_retry= sets how long a reader opens a pack again that is missing, stale or not yet a pack.
+- *Format:* A new pack is format v3 (=PACK_MAGIC_V3=): the digest of each record covers the offset of that record, so a pack stored inside a record is not read as the outer pack. Packs of v1 and v2 still open, and their compaction still writes v2. Releases before 0.16.0 refuse a v3 pack, so programs that share one move to 0.16.0 together.
+- *Fixes that refuse a log accepted before:* =Writer::open= and =Writer::open_shared= refuse a store that has entries or tiles and no tree state. A pack that has a hard link in another directory is refused, because writers that open it through the two names would take two locks.
+- *Other fixes:* A crash no longer drops a directory made for a tile or a pack: every parent up to the first directory that existed is synced. Writers that open one pack through a symbolic link, a path with =..= or a hard link in the same directory take one lock. A pack cut inside its magic is taken over by a writer. A writer that waits for the log looks at the lock first, backs off with a jitter and writes no temporary file.
+- *Docs & CI:* =pixi run formal= checks the Merkle tree with Lean 4 and the order of append and checkpoint with a Temporal Logic of Actions model. The Bloom filter, the Ed25519 signature, the merge-tree store and the order of tile writes name the works they follow.
+
 ** 0.15.0 (2026-12-23)
 
 - *Features:* Several writers append to one log in turns: =Writer::open_shared= and =Store::open_concurrent= (=Store::open_split_concurrent= for a data and an index store) over a =PosixStore=, a =PackStore= or a =MemoryStore=, with =hold= and =release= for several changes in one turn and =SharedStore= for a store of your own. A turn is a kernel lock that ends with its process; Windows and Solaris have none, so a log in files has one writer at a time there. Added =Store::put_blob= and =Store::blob= for records longer than an entry, stored under their SHA-256, and =Reader::entries=, which walks a range of entries and reads each bundle once.

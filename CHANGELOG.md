@@ -5,6 +5,39 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.16.0 (2026-12-23)
+
+### Fixes
+
+- A directory created for a tile or a pack is synced with every parent up to the first directory that already existed.
+  A crash can no longer drop that directory and the files created inside it.
+- A pack cut inside its magic, whose bytes are a prefix of a known magic, is taken over by a writer.
+  A reader leaves that file, and any other short file stays an error.
+- A pack this version creates is format v3, and the digest of each record covers that record's offset in the file.
+  A pack stored inside a record is not read as the outer pack.
+  Packs written as v1 or v2 still open, and compaction of those packs still writes v2.
+  Releases before 0.16.0 refuse a v3 pack, so programs that share one move to 0.16.0 together.
+- A reader that meets a missing file, a stale handle, or a file that is not a pack opens the path again until `PackStore::set_read_retry`.
+  An error that stays is returned with that error as its cause.
+- A writer that waits for the log looks at the lock before creating it, and backs off with a jitter.
+  Waiting no longer writes a temporary file on every attempt.
+- Writers that open one pack through two names take one lock.
+  A symbolic link and a path with `..` are resolved, hard links in one directory share the lock, and a hard link in another directory is refused.
+- `Writer::open` and `Writer::open_shared` refuse a store that has entries or tiles and no tree state.
+  `TreeState::recover` rebuilds that state from the entries and the tiles.
+
+### Documentation
+
+- The Bloom filter, the Ed25519 signature, the merge-tree store and the tile write order name the works they follow.
+
+### Miscellaneous
+
+- `pixi run formal` checks the Merkle tree hash and the inclusion and consistency checks with Lean 4.
+  The same task checks the append and checkpoint order with a Temporal Logic of Actions model.
+  The model writes an index row only when a bundle seals.
+  `formal/check.sh` runs the PosixStore checks when `formal/StorePath.lean` or `formal/StorePath.tla` is present.
+
+
 ## 0.15.0 (2026-12-23)
 
 ### Features
