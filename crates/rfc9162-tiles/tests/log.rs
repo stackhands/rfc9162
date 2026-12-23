@@ -1,14 +1,19 @@
 //! A log written through the writer reads back entry for entry, survives a
-//! reopen, refuses a second writer, and quarantines a torn tail on open.
+//! reopen, refuses a second writer, quarantines a torn tail on open, and goes
+//! on after a store that failed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use rfc9162::leaf_hash;
 use rfc9162_tiles::index::{identity, no_keys, Manifest};
 use rfc9162_tiles::layout::{TREE_STATE, TREE_STATE_LOCK};
-use rfc9162_tiles::{Error, MemoryStore, PosixStore, Reader, Signer, TileStore, Writer};
+use rfc9162_tiles::log::TreeState;
+use rfc9162_tiles::{
+    Error, MemoryStore, PosixStore, Reader, SharedStore, Signer, StoreTurn, TileStore, Writer,
+};
 
 fn entry(i: u64) -> Vec<u8> {
     format!("record {i}").into_bytes()
@@ -248,6 +253,134 @@ fn tiles_without_a_tree_state_are_all_torn() {
     assert_eq!(writer.size(), 0);
     assert_eq!(writer.quarantined().0.len(), 2);
     assert!(store.list("tile").unwrap().is_empty());
+}
+
+/// A store that fails once: it does not make the change, or makes it and says
+/// that it failed.
+#[derive(Default)]
+struct Fails {
+    store: MemoryStore,
+    /// Changes until the one that fails.
+    left: Cell<Option<usize>>,
+    made: bool,
+}
+
+impl Fails {
+    fn change<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let left = self.left.get();
+        self.left.set(left.and_then(|left| left.checked_sub(1)));
+        match left {
+            Some(0) if self.made => change().and(Err(io::Error::other("made"))),
+            Some(0) => Err(io::Error::other("not made")),
+            _ => change(),
+        }
+    }
+}
+
+impl TileStore for Fails {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.store.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.change(|| self.store.put(path, bytes))
+    }
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.change(|| self.store.create_new(path, bytes))
+    }
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.change(|| self.store.delete(path))
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.change(|| self.store.rename(from, to))
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.store.list(prefix)
+    }
+}
+
+impl SharedStore for Fails {
+    fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
+        self.store.turn(wait)
+    }
+}
+
+/// How a writer has the log while its store fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Has {
+    /// From open to drop.
+    ItAlone,
+    /// In a turn that outlasts the append.
+    ItsTurn,
+    /// For the append alone.
+    ATurnForIt,
+}
+
+/// The store fails at each change of an append in turn. The same writer goes
+/// on from the tree there is then, which somebody may have read or signed: the
+/// batch is in the log as a whole or not at all, and nothing is left of it in
+/// the second case.
+#[test]
+fn a_writer_goes_on_from_the_log_there_is_when_its_store_failed() {
+    let (base, batch) = (entries(0..250), entries(250..260));
+    for has in [Has::ItAlone, Has::ItsTurn, Has::ATurnForIt] {
+        for (made, asks) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut sizes = Vec::new();
+            for at in 0.. {
+                let what = format!("{has:?}, change {at} made: {made}, asks: {asks}");
+                let store = Fails {
+                    made,
+                    ..Fails::default()
+                };
+                let mut writer = match has {
+                    Has::ItAlone => Writer::open(&store, no_keys()),
+                    _ => Writer::open_shared(&store, no_keys(), Duration::ZERO),
+                }
+                .unwrap();
+                writer.append_batch(base.clone()).unwrap();
+                if has == Has::ItsTurn {
+                    writer.hold().unwrap();
+                }
+
+                store.left.set(Some(at));
+                let returned = writer.append_batch(batch.clone());
+                let failed = store.left.replace(None).is_none();
+                let there = TreeState::read(&store.store).unwrap().unwrap();
+                if asks {
+                    writer.hold().unwrap();
+                    assert_eq!(writer.tree_state(), there, "{what}");
+                }
+                let whole = returned.is_ok();
+                if let Ok(range) = returned {
+                    assert_eq!((range, there.size), (250..260, 260), "{what}");
+                }
+                assert_eq!(writer.append(b"next").unwrap(), there.size, "{what}");
+                assert_eq!(writer.append(b"last").unwrap(), there.size + 1, "{what}");
+                drop(writer);
+
+                let mut want = base.clone();
+                if there.size != 250 {
+                    want.extend(batch.clone());
+                }
+                want.extend([b"next".to_vec(), b"last".to_vec()]);
+                let writer = Writer::open(store.store.clone(), no_keys()).unwrap();
+                // What an append that went through failed to clean up is open's
+                // to move, and no part of the batch.
+                assert!(whole || writer.quarantined().0.is_empty(), "{what}");
+                let reader = Reader::open(&store.store, no_keys()).unwrap();
+                let found = reader.entries(0..u64::MAX).map(|e| e.unwrap().1);
+                assert_eq!(found.collect::<Vec<_>>(), want, "{what}");
+                let leaves: Vec<_> = want.iter().map(|e| leaf_hash(e)).collect();
+                assert_eq!(reader.root(), rfc9162::root(&leaves), "{what}");
+                sizes.push(there.size);
+                if !failed {
+                    break;
+                }
+            }
+            // The tree state is one of the changes.
+            assert!(sizes.is_sorted(), "{sizes:?}");
+            assert_eq!((sizes.first(), sizes.last()), (Some(&250), Some(&260)));
+        }
+    }
 }
 
 #[test]

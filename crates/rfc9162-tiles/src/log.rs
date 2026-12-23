@@ -132,6 +132,12 @@ pub struct Writer<S: TileStore> {
     manifest: Manifest,
     quarantined: Vec<String>,
     torn_dir: Option<String>,
+    /// A change did not end: the store may hold files the tree state does not
+    /// cover, or a tree state ahead of the tree here. The next change reads
+    /// the log again and moves the torn tail aside first, and a shared writer
+    /// that gives the log back before that leaves its lock for the next turn
+    /// to find.
+    torn: bool,
     /// Nothing for a writer that holds the lock from open to drop.
     shared: Option<Shared<S>>,
 }
@@ -141,9 +147,6 @@ struct Shared<S> {
     take: fn(&S, Duration) -> io::Result<StoreTurn>,
     wait: Duration,
     turn: Option<StoreTurn>,
-    /// Something the tree state does not cover may be in the store, so the
-    /// lock stays for the next turn to find.
-    torn: bool,
 }
 
 impl<S: TileStore> Writer<S> {
@@ -169,6 +172,7 @@ impl<S: TileStore> Writer<S> {
                 manifest: loaded.manifest,
                 quarantined: loaded.quarantined,
                 torn_dir: loaded.torn_dir,
+                torn: false,
                 shared: None,
             }),
             Err(e) => {
@@ -202,11 +206,11 @@ impl<S: TileStore> Writer<S> {
             manifest: Manifest::default(),
             quarantined: Vec::new(),
             torn_dir: None,
+            torn: false,
             shared: Some(Shared {
                 take: S::turn,
                 wait,
                 turn: None,
-                torn: false,
             }),
         };
         writer.hold_after(true)?;
@@ -218,29 +222,30 @@ impl<S: TileStore> Writer<S> {
     /// [`release`](Self::release) or drop, after catching up with the other
     /// writers. [`size`](Self::size), [`root`](Self::root) and the rest are
     /// those of the log while it is held, and those this writer last saw
-    /// otherwise. Nothing to do for a writer that holds the log already, as
-    /// one from [`open`](Self::open) always does.
+    /// otherwise. For a writer that holds the log already, as one from
+    /// [`open`](Self::open) always does, there is something to do only after
+    /// an append that failed: the log is read again and what the append left
+    /// is moved aside.
     pub fn hold(&mut self) -> Result<()> {
         self.hold_after(false)
     }
 
     /// [`hold`](Self::hold), looking for a torn tail when `sweep` says so as
-    /// well as when an earlier turn left its lock.
+    /// well as when a change of this writer or of an earlier turn left one.
     fn hold_after(&mut self, sweep: bool) -> Result<()> {
-        let Some(shared) = &mut self.shared else {
-            return Ok(());
-        };
-        if shared.turn.is_some() {
+        let held = self.held();
+        if let Some(shared) = self.shared.as_mut().filter(|_| !held) {
+            let (turn, left) = take_turn(&self.store, shared.take, shared.wait)?;
+            shared.turn = Some(turn);
+            self.torn = left;
+        } else if !self.torn {
             return Ok(());
         }
-        let (turn, left) = take_turn(&self.store, shared.take, shared.wait)?;
-        shared.turn = Some(turn);
-        shared.torn = left;
-        let caught_up = self.catch_up(sweep || left);
-        if caught_up.is_err() {
+        let caught_up = self.catch_up(sweep || self.torn);
+        if caught_up.is_ok() {
+            self.torn = false;
+        } else if !held {
             self.release();
-        } else if let Some(shared) = &mut self.shared {
-            shared.torn = false;
         }
         caught_up
     }
@@ -261,7 +266,7 @@ impl<S: TileStore> Writer<S> {
         let Some(turn) = shared.turn.take() else {
             return;
         };
-        if !shared.torn {
+        if !self.torn {
             // A lock that stays costs the next turn a sweep and nothing
             // else, so a failure here does not undo what this turn appended.
             let _ = self.store.delete(TREE_STATE_LOCK);
@@ -362,8 +367,10 @@ impl<S: TileStore> Writer<S> {
     }
 
     /// Store paths open moved aside because the tree state did not cover
-    /// them, and the `.state/torn-<utc>` directory they went to. For a shared
-    /// writer, the last ones it moved, at open or in a later turn.
+    /// them, and the `.state/torn-<utc>` directory they went to. When this
+    /// writer moved more later, after an append of its own that failed or, for
+    /// a shared writer, after one another writer did not live to finish, the
+    /// last ones it moved.
     #[must_use]
     pub fn quarantined(&self) -> (&[String], Option<&str>) {
         (&self.quarantined, self.torn_dir.as_deref())
@@ -382,8 +389,9 @@ impl<S: TileStore> Writer<S> {
     ///
     /// The batch is in the log as a whole or not at all. When the store
     /// fails ([`Error::Io`]) it can be either, since the tree state may have
-    /// been written: a shared writer that has to know takes the log
-    /// ([`hold`](Self::hold)) and looks at its [`size`](Self::size).
+    /// been written: a writer that has to know calls [`hold`](Self::hold) and
+    /// looks at the [`size`](Self::size). The next append does the same first,
+    /// so it goes after the batch when the batch is in the log.
     pub fn append_batch<I>(&mut self, entries: I) -> Result<Range<u64>>
     where
         I: IntoIterator<Item = Vec<u8>>,
@@ -399,20 +407,10 @@ impl<S: TileStore> Writer<S> {
         let held = self.held();
         self.hold()?;
         let turn = Turn { writer: self, held };
-        let torn = turn.writer.begin_writing();
+        turn.writer.torn = true;
         let appended = turn.writer.write_batch(entries)?;
-        if let Some(shared) = &mut turn.writer.shared {
-            shared.torn = torn;
-        }
+        turn.writer.torn = false;
         Ok(appended)
-    }
-
-    /// Marks the store as torn, for a shared writer, until the changes that
-    /// follow are whole, and says whether it was before.
-    fn begin_writing(&mut self) -> bool {
-        self.shared
-            .as_mut()
-            .is_some_and(|shared| std::mem::replace(&mut shared.torn, true))
     }
 
     fn write_batch(&mut self, entries: Vec<Vec<u8>>) -> Result<Range<u64>> {
