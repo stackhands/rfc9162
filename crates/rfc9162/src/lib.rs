@@ -60,11 +60,10 @@ pub fn root(leaves: &[[u8; 32]]) -> [u8; 32] {
 /// The largest power of two strictly below `width`, which is where a tree of
 /// that width divides.
 fn split_point(width: usize) -> usize {
-    let mut split = 1usize;
-    while split * 2 < width {
-        split *= 2;
+    if width <= 2 {
+        return 1;
     }
-    split
+    1usize << (usize::BITS - 1 - (width - 1).leading_zeros())
 }
 
 /// What a store publishes: how many entries it has, and the root over them.
@@ -655,5 +654,30 @@ mod tests {
         }
         assert!(!verify_consistency(12, &upper, 12, &later.root, &[]));
         assert!(from_hex(&upper).is_none());
+    }
+
+    #[test]
+    fn a_wide_split_does_not_overflow() {
+        fn checked(width: usize) -> Option<usize> {
+            let mut split = 1usize;
+            loop {
+                let prod = split.checked_mul(2)?;
+                if prod >= width {
+                    return Some(split);
+                }
+                split = prod;
+            }
+        }
+
+        for width in 0..=4096 {
+            assert_eq!(split_point(width), checked(width).unwrap(), "{width}");
+        }
+        let half = 1usize << (usize::BITS - 1);
+        assert_eq!(split_point(half), checked(half).unwrap());
+        assert_eq!(split_point(half), half >> 1);
+        assert!(checked(half + 1).is_none());
+        assert_eq!(split_point(half + 1), half);
+        assert!(checked(usize::MAX).is_none());
+        assert_eq!(split_point(usize::MAX), half);
     }
 }

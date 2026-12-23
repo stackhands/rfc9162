@@ -38,6 +38,12 @@ lean_broken StorePath-broken-link.lean
 lean_broken StorePath-broken-file.lean
 lean_ok DirSync.lean
 lean_broken DirSync-broken.lean
+lean_ok SplitPoint.lean
+lean_broken SplitPoint-broken-short.lean
+lean_broken SplitPoint-broken-wide.lean
+lean_broken SplitPoint-broken-below.lean
+lean_broken SplitPoint-broken-three.lean
+lean_broken SplitPoint-broken-high.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
@@ -87,3 +93,6 @@ tlc_broken StorePath-broken-link.cfg SymlinkIsNotRead StorePath-broken-link Stor
 tlc_broken StorePath-broken-file.cfg FileIsRead StorePath-broken-file StorePath.tla
 tlc_ok DirSync.cfg DirSync DirSync.tla
 tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
+tlc_ok SplitPoint.cfg SplitPoint SplitPoint.tla
+tlc_broken SplitPoint-overflow.cfg NoOverflow SplitPoint-overflow SplitPoint.tla
+tlc_broken SplitPoint-short.cfg SplitIsBelow SplitPoint-short SplitPoint.tla

@@ -101,3 +101,27 @@ Lean 4 must reject each broken file with the output "is false".
 `formal/DirSync.cfg` syncs those parents, and `NewDirectoriesSurvive` is kept.
 `formal/DirSync-broken.cfg` leaves those parents unsynced, and `NewDirectoriesSurvive` fails.
 The directory bound is one existing parent and two new directories below it.
+
+## Split point
+
+`formal/SplitPoint.lean` and `formal/SplitPoint.tla` cover `split_point` in `crates/rfc9162/src/lib.rs`.
+`split_point` is the largest power of two strictly below the width.
+The Lean 4 bound is every width from 2 through 2^64 - 1.
+`splitPoint_below` says the shift stays below the width.
+`splitPoint_covers` says twice the shift reaches the width.
+`splitPoint_pow` says the shift is a power of two.
+`splitPoint_largest` says every power of two below the width is at most the shift.
+`formal/SplitPoint-broken-short.lean` forces the shift to 1, and `splitPoint_covers` and `splitPoint_largest` fail.
+`formal/SplitPoint-broken-wide.lean` returns 0 above 2^63, and `above_the_high_bit`, `at_the_top_of_the_word`, `doubled_high_bit_does_not_fit_in_the_word` and `wrapped_loop_is_not_the_wide_split` fail.
+`formal/SplitPoint-broken-below.lean` returns the width itself, and `splitPoint_below` fails.
+`formal/SplitPoint-broken-three.lean` returns 3 above width 2, and `splitPoint_pow` fails.
+`formal/SplitPoint-broken-high.lean` returns 2^63 at width 2^63, and `at_the_high_bit` fails.
+
+The Temporal Logic of Actions split model uses a 4-bit word and widths 2 through 15.
+A 64-bit word has the same shape at bit 63.
+`SplitIsBelow` says a finished split is the largest power of two strictly below the width.
+`NoOverflow` says forming `split * 2` never leaves the word.
+`formal/SplitPoint.cfg` uses the shift.
+`formal/SplitPoint-short.cfg` stops at 1, and `SplitIsBelow` fails.
+`formal/SplitPoint-overflow.cfg` doubles, and `NoOverflow` fails.
+Each broken configuration must report the named invariant as violated.
