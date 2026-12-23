@@ -192,10 +192,11 @@ impl<S: TileStore> Writer<S> {
     /// among everybody's. `Error::Locked` when the turn does not come in
     /// time, as while a writer from [`open`](Self::open) is there.
     ///
-    /// A writer that dies during an append keeps nobody waiting. The kernel
-    /// ends its turn, and the next writer moves aside what the tree state
-    /// does not cover, as open does, and goes on from the last append that
-    /// was whole.
+    /// A writer that dies during an append keeps nobody on its machine
+    /// waiting. The kernel ends its turn, and the next writer moves aside
+    /// what the tree state does not cover, as open does, and goes on from the
+    /// last append that was whole. [`crate::turn`] says when a lock is left
+    /// to be removed by hand.
     pub fn open_shared(store: S, keys: KeyFn, wait: Duration) -> Result<Self>
     where
         S: SharedStore,

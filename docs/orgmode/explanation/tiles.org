@@ -54,6 +54,18 @@ A lock that no turn under the running kernel left is respected like that of a li
 The append then returns =Error::Locked= once its wait is over, until someone who knows that the writer is gone deletes the lock.
 Where the system has no such kernel lock, as on Windows, =open_shared= returns an =Unsupported= I/O error.
 
+** Writers on several machines
+
+A shared writer has its locks as files as well, =.state/treeState.lock= in the log and =<pack>.lock= beside a pack, so writers on several machines can append to one log on a network file system.
+They keep each other out where a kernel lock reaches all machines, as on NFS 4, and where it ends at the machine, as with the mount options =local_lock= of NFS and =localflock= of Lustre.
+They do not on a file system that grants a kernel lock to everyone who asks: entries get lost there.
+
+When a writer dies, the next writer on the same machine removes its locks.
+Writers on other machines leave them alone, and so does everyone once that machine has restarted, until someone who knows that the writer is gone removes them: =<pack>.lock= with =PackStore::break_lock=, and =.state/treeState.lock= and =.state/publish.lock= with =TileStore::delete=, which works in a pack as in a directory.
+
+After a compaction a reader on another machine can get an error for a while, such as =Stale file handle= or =No such file or directory=, until that machine looks for the pack again.
+What it read before is still true; it only has to ask again.
+
 ** Keys and single-file packs
 
 Every entry receives the identity key =SHA-256(entry)= plus any keys returned by the caller's key function.

@@ -50,6 +50,8 @@ A write is a temporary file, fsync and rename. The order is bundles, hash tiles,
 
 `Writer::open` is the only writer until it is dropped. Writers from `Writer::open_shared`, in one process or in many, take turns: an append waits for the log, catches up with what the others appended, and gives the log back. A writer that is killed in the middle of an append leaves nothing to clean up by hand: the kernel ends its turn, and the next writer goes on from the last append that was whole. `hold` and `release` put several changes into one turn, for an append and the checkpoint that signs it.
 
+The writers can be on several machines that share a network file system. The lock that a writer left when it died is then removed by hand before the others go on, unless another writer runs on its machine.
+
 ## Keys and checkpoints
 
 `Writer::open` takes a key function, `Fn(&[u8]) -> Vec<Vec<u8>>`. `SHA-256(entry)` is always a key. `Reader::find` returns the indexes of entries that carry a key, through the manifest, the filters and the sidecars, then a scan of the unsealed tail.

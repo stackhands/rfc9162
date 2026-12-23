@@ -31,10 +31,15 @@
 //! removes it once the operator knows no writer is alive. Shared writers
 //! first take the kernel lock on `<pack>.turn` ([`crate::turn`]), which ends
 //! with their process, so the `<pack>.lock` of one that crashed is known to
-//! be left over and the next writer removes it. Readers open the
-//! pack without a lock and see every record whose digest holds; a reader
-//! re-reads the tail before each operation, so it sees what a writer has
-//! appended since, and reopens the pack after a compaction.
+//! be left over and the next writer on that machine removes it. A log in the
+//! pack has its own `.state/treeState.lock`, which is a path in it: where the
+//! first has to be broken by hand, this one goes with [`TileStore::delete`].
+//! The locks are named after the path of the pack, so all its writers have to
+//! open it by the same one, and none through a link to it.
+//!
+//! Readers open the pack without a lock and see every record whose digest
+//! holds; a reader re-reads the tail before each operation, so it sees what a
+//! writer has appended since, and reopens the pack after a compaction.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

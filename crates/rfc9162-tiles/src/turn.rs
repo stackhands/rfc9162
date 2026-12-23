@@ -18,7 +18,9 @@
 //! system can keep `flock` within one node, so a lock left under another
 //! kernel, or under a lock file that has since been replaced, says nothing
 //! about its writer; it is respected like the lock of a writer that is
-//! alive, and removing it takes someone who knows.
+//! alive, and removing it takes someone who knows. A file system that grants
+//! `flock` to everyone who asks is not one for shared writers: each would
+//! take the locks of the others for left over.
 //!
 //! Writers wait in two steps, the second behind a lock of its own (`.next`
 //! beside the turn's file). A writer that ends its turn and wants another at
