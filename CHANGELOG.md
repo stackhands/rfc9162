@@ -5,6 +5,15 @@ The crates carry the one workspace version and are released together.
 
 <!-- towncrier release notes start -->
 
+## 0.14.5 (2026-12-23)
+
+### Fixes
+
+- Compile on Windows with a stable compiler: since 0.14.2 the pack store called `file_index` and `volume_serial_number` of the standard library, which only nightly compilers have.
+- Wait on Windows for the lock of a shared pack also while its holder removes it: the lock file refuses to be opened in that moment, and the change failed with `PermissionDenied`.
+- Write to `PosixStore` and `PackStore` on Windows: both opened a directory to make a new name in it durable, in a way that Windows refuses, so every write failed.
+
+
 ## 0.14.4 (2026-12-19)
 
 ### Fixes
