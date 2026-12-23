@@ -1,4 +1,8 @@
 //! PosixStore writes land whole or not at all.
+//!
+//! What cuts a write short here is a limit on the size of a file, which a
+//! process has under Unix and not under Windows.
+#![cfg(unix)]
 
 use std::ffi::OsStr;
 use std::process::{Command, Output};

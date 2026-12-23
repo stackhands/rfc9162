@@ -12,6 +12,9 @@ use rfc9162_tiles::{MemoryStore, TileStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod common;
+use common::symlink;
+
 const TS: &str = "2026-11-27T00:00:00Z";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +140,7 @@ fn a_key_inside_the_log_dir_is_refused() {
     ledger.sign_with_key(&outside, &log_dir, TS).unwrap();
 
     let via = log_dir.join("via.pem");
-    std::os::unix::fs::symlink(&outside, &via).unwrap();
+    symlink(&outside, &via);
     let error = ledger.sign_with_key(&via, &log_dir, TS).unwrap_err();
     assert!(
         error
@@ -147,7 +150,7 @@ fn a_key_inside_the_log_dir_is_refused() {
     );
 
     let pointed = root.path().join("pointed.pem");
-    std::os::unix::fs::symlink(&inside, &pointed).unwrap();
+    symlink(&inside, &pointed);
     let error = ledger.sign_with_key(&pointed, &log_dir, TS).unwrap_err();
     assert!(
         error.to_string().contains("inside the log directory"),

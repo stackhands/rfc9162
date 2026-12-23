@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::store::TileStore;
+use crate::store::{PosixStore, TileStore};
 
 static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -429,7 +429,7 @@ impl PackStore {
             return Ok(());
         }
         let meta = fs::metadata(&self.path)?;
-        if file_replaced(&meta, &inner.file)? {
+        if file_replaced(&self.path, &meta, &inner.file)? {
             *inner = load(&self.path, self.writer)?;
             return Ok(());
         }
@@ -472,22 +472,29 @@ impl PackStore {
     }
 }
 
-fn file_replaced(path_meta: &std::fs::Metadata, file: &File) -> io::Result<bool> {
-    let fd = file.metadata()?;
+/// Whether the path names another file than `file`, because a compaction put
+/// a new pack in its place.
+fn file_replaced(path: &Path, path_meta: &fs::Metadata, file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        let fd = file.metadata()?;
         Ok(path_meta.ino() != fd.ino() || path_meta.dev() != fd.dev())
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        Ok(path_meta.file_index() != fd.file_index()
-            || path_meta.volume_serial_number() != fd.volume_serial_number())
+        // The standard library gives the index of a file on nightly compilers only.
+        use winapi_util::file::information;
+        let _ = path_meta;
+        let named = information(File::open(path)?)?;
+        let open = information(file)?;
+        Ok(named.file_index() != open.file_index()
+            || named.volume_serial_number() != open.volume_serial_number())
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path_meta, fd);
+        let _ = (path, path_meta, file);
         Ok(true)
     }
 }
@@ -703,13 +710,21 @@ fn acquire(lock: &Path, wait: Duration) -> io::Result<ChangeLock> {
                     file,
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < wait => {
+            Err(e) if may_come_free(&e) && start.elapsed() < wait => {
                 std::thread::sleep(pause.min(wait.saturating_sub(start.elapsed())));
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Whether a lock that was not taken may be had a moment later. While its
+/// holder removes the lock file, Windows refuses to open that name with
+/// `PermissionDenied`.
+fn may_come_free(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock
+        || cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn take_lock(lock: &Path) -> io::Result<File> {
@@ -752,7 +767,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    File::open(parent)?.sync_all()
+    PosixStore::sync_dir(parent)
 }
 
 fn release_lock(file: &File, path: &Path) {

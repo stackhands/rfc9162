@@ -9,7 +9,7 @@
 //! there, so the root must be on a file system with hard links.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,8 +161,25 @@ impl PosixStore {
         }
     }
 
-    fn sync_dir(dir: &Path) -> io::Result<()> {
-        File::open(dir)?.sync_all()
+    /// Makes the names in `dir` durable: one that was added, moved or removed
+    /// there stays so after a crash of the machine.
+    pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Windows opens a directory only with this flag, and flushes it
+            // only through a handle that may write to it.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)?
+                .sync_all()
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(dir)?.sync_all()
+        }
     }
 
     fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> io::Result<()> {

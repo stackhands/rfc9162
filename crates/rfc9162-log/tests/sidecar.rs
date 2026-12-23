@@ -9,6 +9,9 @@ use rfc9162::{hex, leaf_hash, verify_inclusion};
 use rfc9162_log::{AuthenticatedLog, Op, Sidecar};
 use rfc9162_tiles::{Checkpoint, Note, PackStore, Signer, TileStore, Verifier};
 
+mod common;
+use common::symlink;
+
 fn meta(actor: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("actor".to_string(), actor.to_string())])
 }
@@ -172,7 +175,7 @@ fn syncing_a_directory_records_what_changed_and_nothing_else() {
     write("etc/ssh/sshd_config", b"Port 22\n");
     write("etc/motd", b"welcome\n");
     write(".sidecar/notes", b"not the project's");
-    std::os::unix::fs::symlink("hosts", project.join("etc/hosts.link")).unwrap();
+    symlink("hosts", project.join("etc/hosts.link"));
     let store = PackStore::open(project.join(".sidecar/pack")).unwrap();
     let mut sidecar = Sidecar::open(&store).unwrap();
     let first = sidecar
@@ -301,9 +304,9 @@ fn syncing_reads_nothing_through_a_planted_symlink() {
     std::fs::write(project.join("etc/hosts"), b"127.0.0.1 localhost\n").unwrap();
     std::fs::write(outside.join("secret"), b"do not log me\n").unwrap();
     std::fs::write(outside.join("tree/inner"), b"nor me\n").unwrap();
-    std::os::unix::fs::symlink(outside.join("secret"), project.join("etc/shadow")).unwrap();
-    std::os::unix::fs::symlink(outside.join("tree"), project.join("vendor")).unwrap();
-    std::os::unix::fs::symlink("etc", project.join("alias")).unwrap();
+    symlink(outside.join("secret"), project.join("etc/shadow"));
+    symlink(outside.join("tree"), project.join("vendor"));
+    symlink("etc", project.join("alias"));
 
     let store = PackStore::open(dir.path().join("pack")).unwrap();
     let mut sidecar = Sidecar::open(&store).unwrap();
@@ -315,7 +318,7 @@ fn syncing_reads_nothing_through_a_planted_symlink() {
     // The one regular file becomes a link to the secret: the path is gone
     // from the project, and the secret is still not read.
     std::fs::remove_file(project.join("etc/hosts")).unwrap();
-    std::os::unix::fs::symlink(outside.join("secret"), project.join("etc/hosts")).unwrap();
+    symlink(outside.join("secret"), project.join("etc/hosts"));
     let second = sidecar.sync_dir(&project, &[], &meta("sync")).unwrap();
     assert_eq!(second.deleted, vec!["etc/hosts"]);
     assert!(second.added.is_empty() && second.changed.is_empty());
@@ -324,7 +327,7 @@ fn syncing_reads_nothing_through_a_planted_symlink() {
     // A root given as a link is the caller's own path and is followed.
     std::fs::write(project.join("etc/motd"), b"welcome\n").unwrap();
     let link = dir.path().join("project-link");
-    std::os::unix::fs::symlink(&project, &link).unwrap();
+    symlink(&project, &link);
     let third = sidecar.sync_dir(&link, &[], &meta("sync")).unwrap();
     assert_eq!(third.added, vec!["etc/motd"]);
     assert!(third.changed.is_empty() && third.deleted.is_empty());
