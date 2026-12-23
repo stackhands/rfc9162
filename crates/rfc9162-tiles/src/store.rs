@@ -122,7 +122,9 @@ static TEMP_NUMBER: AtomicU64 = AtomicU64::new(0);
 /// A directory. Every path is resolved under the root; `..`, absolute paths
 /// and empty elements are refused.
 ///
-/// On Unix a symbolic link below the root is refused rather than followed.
+/// On Unix a parent symbolic link is refused.
+/// `get` and `exists` refuse a final link.
+/// `put`, `delete` and `rename` act on that link without following it.
 #[derive(Debug, Clone)]
 pub struct PosixStore {
     root: PathBuf,
@@ -815,9 +817,36 @@ impl SharedStore for PosixStore {
         #[cfg(unix)]
         {
             let root = self.root_fd()?;
-            ensure(&root, &[c".state".to_owned()]).map_err(|error| link_error(".state", error))?;
-            let path = self.root.join(TURN);
-            Ok(FileTurn::take(&path, wait)?.into())
+            let Some((state_name, turn_name)) = TURN.split_once('/') else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "turn path"));
+            };
+            let state_c = CString::new(state_name)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "turn path"))?;
+            let turn_c = CString::new(turn_name)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "turn path"))?;
+            let next_c = CString::new(format!("{turn_name}.next"))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "turn path"))?;
+            let state = ensure(&root, std::slice::from_ref(&state_c))
+                .map_err(|error| link_error(state_name, error))?;
+            let held = fstat(&state).map_err(io::Error::from)?;
+            let named = statat(&root, &state_c, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| link_error(state_name, io::Error::from(error)))?;
+            if held.st_ino != named.st_ino || held.st_dev != named.st_dev {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, ".state changed"));
+            }
+            if FileType::from_raw_mode(named.st_mode) != FileType::Directory {
+                return Err(link_error(
+                    state_name,
+                    io::Error::from_raw_os_error(Errno::LOOP.raw_os_error()),
+                ));
+            }
+            let turn = FileTurn::take_at(&state, &turn_c, &next_c, wait)?;
+            let now = statat(&root, &state_c, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| link_error(state_name, io::Error::from(error)))?;
+            if held.st_ino != now.st_ino || held.st_dev != now.st_dev {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, ".state changed"));
+            }
+            Ok(turn.into())
         }
         #[cfg(not(unix))]
         {
@@ -1185,6 +1214,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symbolic_link_is_not_followed() {
+        use std::os::unix::fs::MetadataExt;
+
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("store");
         let outside = parent.path().join("outside");
@@ -1217,6 +1248,23 @@ mod tests {
         assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
         let err = store.list("via").unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
+
+        let before = fs::metadata(outside.join("secret")).unwrap();
+        store.rename("secret", "kept").unwrap();
+        assert!(fs::symlink_metadata(root.join("kept"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let after = fs::metadata(outside.join("secret")).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
+        let listed = store.list("").unwrap();
+        assert!(listed.iter().any(|path| path == "via"), "{listed:?}");
+        assert!(
+            listed.iter().all(|path| !path.starts_with("via/")),
+            "{listed:?}"
+        );
+        store.rename("kept", "secret").unwrap();
 
         store.put("secret", b"inside").unwrap();
         assert_eq!(
@@ -1282,6 +1330,108 @@ mod tests {
             Err(err) => assert!(err.to_string().contains("symbolic link"), "{err}"),
         }
         assert!(!outside.join("turn").exists());
+        assert!(!outside.join("turn.next").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_state_link_creates_nothing_outside() {
+        use std::sync::atomic::Ordering;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let store = PosixStore::open(&root).unwrap();
+        drop(store.turn(Duration::ZERO).unwrap());
+
+        let state = root.join(".state");
+        let saved = root.join(".state.saved");
+        fs::rename(&state, &saved).unwrap();
+        std::os::unix::fs::symlink(&outside, &state).unwrap();
+        match store.turn(Duration::ZERO) {
+            Ok(_) => panic!("a turn followed a swapped .state"),
+            Err(err) => assert!(err.to_string().contains("symbolic link"), "{err}"),
+        }
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&saved, &state).unwrap();
+
+        let swaps = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let swap_state = state.clone();
+        let swap_outside = outside.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let parked = swap_state.with_file_name(".state.parked");
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..80 {
+                    if fs::rename(&swap_state, &parked).is_ok() {
+                        let linked = std::os::unix::fs::symlink(&swap_outside, &swap_state).is_ok();
+                        if linked {
+                            swaps.fetch_add(1, Ordering::SeqCst);
+                        }
+                        std::thread::yield_now();
+                        if linked {
+                            let _ = fs::remove_file(&swap_state);
+                        }
+                        if fs::rename(&parked, &swap_state).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            go.store(true, Ordering::SeqCst);
+            while !done.load(Ordering::SeqCst) {
+                let _ = store.turn(Duration::ZERO);
+                let extras: Vec<_> = fs::read_dir(&outside)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert!(extras.is_empty(), "{extras:?}");
+                std::thread::yield_now();
+            }
+        });
+        assert!(swaps.load(Ordering::SeqCst) > 0, "no swap succeeded");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_state_directory_keeps_one_turn() {
+        use std::sync::mpsc;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let store = PosixStore::open(&root).unwrap();
+        let first = store.turn(Duration::ZERO).unwrap();
+
+        let (took, took_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let waiter = store.clone();
+            scope.spawn(move || {
+                let turn = waiter.turn(Duration::from_secs(10));
+                took.send(turn.is_ok()).unwrap();
+                release_rx.recv().unwrap();
+                drop(turn);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            fs::rename(root.join(".state"), root.join(".state.old")).unwrap();
+            fs::create_dir(root.join(".state")).unwrap();
+            drop(first);
+            let waiter_holds = took_rx.recv().unwrap();
+            let third = store.turn(Duration::ZERO);
+            let both = waiter_holds && third.is_ok();
+            drop(third);
+            release.send(()).unwrap();
+            assert!(!both, "two writers held the turn at once");
+        });
     }
 
     #[cfg(unix)]

@@ -35,6 +35,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::ffi::CStr;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+
 use crate::store::TileStore;
 
 /// A store several writers change, one turn at a time.
@@ -249,6 +254,7 @@ impl Drop for FileTurn {
 impl FileTurn {
     /// Waits up to `wait` for the turn on the file at `path`. The file, and
     /// the one waiters lock, are created when absent and never removed.
+    #[cfg_attr(all(unix, any(not(test), target_os = "solaris")), allow(dead_code))]
     pub(crate) fn take(path: &Path, wait: Duration) -> io::Result<Self> {
         wait_for(
             path.display(),
@@ -256,6 +262,80 @@ impl FileTurn {
             || Self::try_next(path),
             || Self::try_take(path),
         )
+    }
+
+    /// `turn` and `next` are opened with `openat` and `O_NOFOLLOW`.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    pub(crate) fn take_at(
+        dir: &OwnedFd,
+        turn: &CStr,
+        next: &CStr,
+        wait: Duration,
+    ) -> io::Result<Self> {
+        let label = turn.to_string_lossy();
+        wait_for(
+            label,
+            wait,
+            || Self::try_at(dir, next),
+            || Self::try_at(dir, turn),
+        )
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    fn try_at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Self>> {
+        loop {
+            match Self::try_lock_at(open_turn_at(dir, name)?, dir, name) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                attempt => return attempt,
+            }
+        }
+    }
+
+    /// [`io::ErrorKind::Interrupted`] asks the caller to open `name` again.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    fn try_lock_at(file: File, dir: &OwnedFd, name: &CStr) -> io::Result<Option<Self>> {
+        use rustix::fs::{flock, fstat, statat, AtFlags, FlockOperation};
+        use rustix::io::Errno;
+
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Ok(None),
+            Err(error) if no_locks(error) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("no kernel lock on {}", name.to_string_lossy()),
+                ))
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // `AT_SYMLINK_NOFOLLOW` keeps a symbolic link from matching this file.
+        let mine = fstat(&file).map_err(io::Error::from)?;
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(now) if now.st_ino == mine.st_ino && now.st_dev == mine.st_dev => Ok(Some(Self {
+                order: format!("{}/{}", kernel(), mine.st_ino),
+                file,
+                process: std::process::id(),
+            })),
+            Err(Errno::NOENT) => Err(io::ErrorKind::Interrupted.into()),
+            Ok(_) => Err(io::ErrorKind::Interrupted.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(all(unix, target_os = "solaris"))]
+    pub(crate) fn take_at(
+        _dir: &OwnedFd,
+        turn: &CStr,
+        _next: &CStr,
+        _wait: Duration,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "no kernel lock on {} on this system",
+                turn.to_string_lossy()
+            ),
+        ))
     }
 
     /// One attempt at the place next in line for the turn on `path`.
@@ -378,6 +458,23 @@ fn open_turn(path: &Path) -> io::Result<File> {
                 e
             }
         })
+}
+
+/// `O_NOFOLLOW` refuses a symbolic link at that name.
+#[cfg(all(unix, not(target_os = "solaris")))]
+fn open_turn_at(dir: &OwnedFd, name: &CStr) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags, RawMode};
+    use rustix::io::Errno;
+
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    match openat(dir, name, flags, Mode::from(0o622 as RawMode)) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(Errno::LOOP) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", name.to_string_lossy()),
+        )),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Whether a lock failed because the file system has none of its kind.
