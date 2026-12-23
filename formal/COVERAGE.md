@@ -1,6 +1,6 @@
 # Formal coverage
 
-The sync commit is rfc9162 develop 19f24bb65481dc8fc359305a567cd10b58ba59ac.
+The sync commit is rfc9162 develop 4ba6727db24735d1215115963962e7e8d91744b8.
 
 `formal/Merkle.lean` covers `leaf_hash`, `node_hash`, `root`, `inclusion_proof`, `verify_inclusion`, `consistency_proof` and `verify_consistency` in `crates/rfc9162/src/lib.rs`.
 A hash is a free term, so equal terms stand for equal SHA-256 inputs.
@@ -56,6 +56,48 @@ Each broken configuration must report the named invariant as violated.
 `lean` and `java` come from `PATH`.
 `TLA2TOOLS` names `tla2tools.jar`.
 One `lean --version` in `formal/` finishes before the other Lean 4 checks and must report version 4.34.1.
-This page is the Merkle log section.
-A `PosixStore` section for `crates/rfc9162-tiles/src/store.rs` can follow it.
-`formal/check.sh` runs the PosixStore checks when `formal/StorePath.lean` or `formal/StorePath.tla` is present.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+From the top of the repository, pass that jar to the formal task:
+
+```sh
+TLA2TOOLS=/path/to/tla2tools.jar pixi run formal
+```
+
+## PosixStore paths
+
+`formal/StorePath.lean` and `formal/StorePath.tla` cover `PosixStore` path open in `crates/rfc9162-tiles/src/store.rs`.
+The functions are `get`, `put`, `create_new`, `delete`, `rename`, `list` and `exists`.
+On Unix each component below the root is opened from its parent directory.
+A symbolic link is not followed.
+The root path the caller passed may still be a link.
+The store bound is one parent component and one final name.
+Each component is one of four kinds: directory, regular file, symbolic link or absent.
+That is 16 openings.
+
+`symlink_parent_is_not_read` says a symbolic-link parent is not read.
+`symlink_name_is_not_read` says a symbolic-link name is not read.
+`regular_file_is_read` says a regular file under a directory is read.
+`formal/StorePath-broken-link.lean` opens and reads a symbolic link, and `symlink_parent_is_not_read` fails.
+`formal/StorePath-broken-file.lean` leaves a regular file unread, and `regular_file_is_read` fails.
+Lean 4 must reject each broken file with the output "is false".
+
+`SymlinkIsNotRead` says a symbolic link on the parent or the final name is not read.
+`FileIsRead` says a regular file under a directory is read.
+`formal/StorePath.cfg` sets `FollowLink` and `SkipFile` false.
+`formal/StorePath-broken-link.cfg` sets `FollowLink` true, and `SymlinkIsNotRead` fails.
+`formal/StorePath-broken-file.cfg` sets `SkipFile` true, and `FileIsRead` fails.
+
+## New directories
+
+`formal/DirSync.lean` and `formal/DirSync.tla` cover `ensure` in `crates/rfc9162-tiles/src/store.rs`.
+`ensure` syncs each new directory and every parent up through the first directory that already existed.
+`new_directories_survive_a_crash` says both new directories survive a crash.
+`formal/DirSync-broken.lean` leaves those parents unsynced, and `new_directories_survive_a_crash` fails.
+`NewDirectoriesSurvive` says a crash keeps both new directories.
+`formal/DirSync.cfg` syncs those parents, and `NewDirectoriesSurvive` is kept.
+`formal/DirSync-broken.cfg` leaves those parents unsynced, and `NewDirectoriesSurvive` fails.
+The directory bound is one existing parent and two new directories below it.

@@ -10,9 +10,16 @@
 //! it. `create_new` links the temporary file at the path instead, which
 //! fails when something is there, so the root must be on a file system with
 //! hard links.
+//!
+//! On Unix every component below the root is opened from the directory that
+//! holds it, and a symbolic link is not followed: a link under the root
+//! cannot name a file outside it.
+//! The root path the caller passed may still be a link.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +28,22 @@ use std::time::Duration;
 
 use crate::layout::TURN;
 use crate::turn::{wait_for, FileTurn, SharedStore, StoreTurn};
+
+#[cfg(unix)]
+use rustix::fs::{
+    fstat, fsync, linkat, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, Dir,
+    FileType, Mode, OFlags, RawMode,
+};
+#[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 
 /// Byte storage keyed by store path.
 pub trait TileStore {
@@ -98,6 +121,8 @@ static TEMP_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// A directory. Every path is resolved under the root; `..`, absolute paths
 /// and empty elements are refused.
+///
+/// On Unix a symbolic link below the root is refused rather than followed.
 #[derive(Debug, Clone)]
 pub struct PosixStore {
     root: PathBuf,
@@ -108,8 +133,18 @@ impl PosixStore {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         ensure_dir(&root)?;
-        ensure_dir(&root.join(".tmp"))?;
-        Ok(Self { root })
+        #[cfg(unix)]
+        {
+            let store = Self { root };
+            let dir = store.root_fd()?;
+            ensure(&dir, &[c".tmp".to_owned()]).map_err(|error| link_error(".tmp", error))?;
+            Ok(store)
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_dir(&root.join(".tmp"))?;
+            Ok(Self { root })
+        }
     }
 
     /// The directory the store lives in.
@@ -118,6 +153,7 @@ impl PosixStore {
         &self.root
     }
 
+    #[cfg(not(unix))]
     fn resolve_file(&self, path: &str) -> io::Result<PathBuf> {
         if path.is_empty() {
             return Err(io::Error::new(
@@ -128,6 +164,7 @@ impl PosixStore {
         self.resolve(path)
     }
 
+    #[cfg(not(unix))]
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
         if path.is_empty() {
             return Ok(self.root.clone());
@@ -145,10 +182,82 @@ impl PosixStore {
         Ok(self.root.join(relative))
     }
 
+    #[cfg(unix)]
+    fn parts(path: &str) -> io::Result<Vec<CString>> {
+        if path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store path is empty",
+            ));
+        }
+        let relative = Path::new(path);
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("store path {path:?} leaves the store"),
+            ));
+        }
+        let mut out = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            let text = name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("store path {path:?} leaves the store"),
+                )
+            })?;
+            let name = CString::new(text).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("store path {path:?} leaves the store"),
+                )
+            })?;
+            out.push(name);
+        }
+        if out.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store path is empty",
+            ));
+        }
+        Ok(out)
+    }
+
+    #[cfg(unix)]
+    fn root_fd(&self) -> io::Result<OwnedFd> {
+        open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+    }
+
     /// A new file under `.tmp` holding `bytes`, synced. It is named after the
     /// process id and a number from `TEMP_NUMBER`; a name that is taken, as
     /// by an earlier process with the same id, is passed over rather than
     /// truncated. A write that fails removes the file.
+    #[cfg(all(unix, test))]
+    fn write_temp(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let root = self.root_fd()?;
+        let tmp = open_dir(&root, c".tmp")?;
+        let name = fresh_temp(&tmp, bytes)?;
+        let text = name
+            .to_str()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temporary name"))?;
+        Ok(self.root.join(".tmp").join(text))
+    }
+
+    /// A new file under `.tmp` holding `bytes`, synced. It is named after the
+    /// process id and a number from `TEMP_NUMBER`; a name that is taken, as
+    /// by an earlier process with the same id, is passed over rather than
+    /// truncated. A write that fails removes the file.
+    #[cfg(not(unix))]
     fn write_temp(&self, bytes: &[u8]) -> io::Result<PathBuf> {
         loop {
             let n = TEMP_NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -191,6 +300,7 @@ impl PosixStore {
         }
     }
 
+    #[cfg(not(unix))]
     fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -294,6 +404,316 @@ fn ensure_dir_in(dir: &Path, dirs: &impl DirSync) -> io::Result<()> {
     dirs.sync_dir(&existing)
 }
 
+#[cfg(unix)]
+fn open_dir(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+    // `O_DIRECTORY` with `O_NOFOLLOW` reports `ENOTDIR` for a link, which
+    // hides the link. Open the name, then require a directory.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = openat(dir, name, flags, Mode::empty()).map_err(io::Error::from)?;
+    let meta = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+        return Err(io::Error::from_raw_os_error(Errno::NOTDIR.raw_os_error()));
+    }
+    Ok(fd)
+}
+
+#[cfg(unix)]
+fn descend(root: &OwnedFd, names: &[CString]) -> io::Result<OwnedFd> {
+    let mut dir = root.try_clone()?;
+    for name in names {
+        dir = open_dir(&dir, name)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn ensure(root: &OwnedFd, names: &[CString]) -> io::Result<OwnedFd> {
+    let mut dir = root.try_clone()?;
+    let mut chain: Vec<OwnedFd> = Vec::new();
+    for name in names {
+        match open_dir(&dir, name) {
+            Ok(child) => {
+                dir = child;
+                if !chain.is_empty() {
+                    chain.push(dir.try_clone()?);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if chain.is_empty() {
+                    chain.push(dir.try_clone()?);
+                }
+                match mkdirat(&dir, name, Mode::from(0o777 as RawMode)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+                dir = open_dir(&dir, name)?;
+                chain.push(dir.try_clone()?);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // The deepest directory first, then each parent, and last the directory
+    // that already existed: a sync makes the names in that directory durable,
+    // which is how the child just created stays after a crash.
+    for held in chain.iter().rev() {
+        fsync(held).map_err(io::Error::from)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn fresh_temp(tmp: &OwnedFd, bytes: &[u8]) -> io::Result<CString> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    loop {
+        let n = TEMP_NUMBER.fetch_add(1, Ordering::Relaxed);
+        let name = CString::new(format!("{}-{n}", std::process::id()))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temporary name"))?;
+        match openat(tmp, &name, flags, Mode::from(0o666 as RawMode)) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = unlinkat(tmp, &name, AtFlags::empty());
+                    return Err(error);
+                }
+                return Ok(name);
+            }
+            Err(Errno::EXIST) => continue,
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn walk(dir: &OwnedFd, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir).map_err(io::Error::from)? {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = entry.file_name();
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    for name in names {
+        let text = name.to_string_lossy().into_owned();
+        let path = if prefix.is_empty() {
+            text
+        } else {
+            format!("{prefix}/{text}")
+        };
+        let listed =
+            statat(dir, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if FileType::from_raw_mode(listed.st_mode) == FileType::Directory {
+            let child = open_dir(dir, name.as_c_str())?;
+            walk(&child, &path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_error(path: &str, error: io::Error) -> io::Error {
+    // `ELOOP` is the kernel's report that `O_NOFOLLOW` stopped on a link.
+    if error.raw_os_error() == Some(Errno::LOOP.raw_os_error()) {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("store path {path:?} is a symbolic link"),
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(unix)]
+impl TileStore for PosixStore {
+    fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_at(path).map_err(|error| link_error(path, error))
+    }
+
+    fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.put_at(path, bytes)
+            .map_err(|error| link_error(path, error))
+    }
+
+    fn create_new(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.create_at(path, bytes)
+            .map_err(|error| link_error(path, error))
+    }
+
+    fn delete(&self, path: &str) -> io::Result<bool> {
+        self.delete_at(path)
+            .map_err(|error| link_error(path, error))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.rename_at(from, to)
+    }
+
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.list_at(prefix)
+            .map_err(|error| link_error(prefix, error))
+    }
+
+    fn exists(&self, path: &str) -> io::Result<bool> {
+        self.exists_at(path)
+            .map_err(|error| link_error(path, error))
+    }
+}
+
+#[cfg(unix)]
+impl PosixStore {
+    fn split(path: &str) -> io::Result<(Vec<CString>, CString)> {
+        let mut parts = Self::parts(path)?;
+        let name = parts
+            .pop()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path is empty"))?;
+        Ok((parts, name))
+    }
+
+    fn read_at(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        let (parents, name) = Self::split(path)?;
+        let root = self.root_fd()?;
+        let parent = match descend(&root, &parents) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let fd = match openat(&parent, &name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io::Error::from(error)),
+        };
+        let meta = fstat(&fd).map_err(io::Error::from)?;
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if kind == FileType::Directory {
+            return Err(io::Error::from_raw_os_error(Errno::ISDIR.raw_os_error()));
+        }
+        if kind != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("store path {path:?} is not a regular file"),
+            ));
+        }
+        let mut file = File::from(fd);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    fn put_at(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let (parents, name) = Self::split(path)?;
+        let root = self.root_fd()?;
+        let parent = ensure(&root, &parents)?;
+        let tmp = open_dir(&root, c".tmp")?;
+        let temp = fresh_temp(&tmp, bytes)?;
+        if let Err(error) = renameat(&tmp, &temp, &parent, &name) {
+            let _ = unlinkat(&tmp, &temp, AtFlags::empty());
+            return Err(io::Error::from(error));
+        }
+        fsync(&parent).map_err(io::Error::from)
+    }
+
+    fn create_at(&self, path: &str, bytes: &[u8]) -> io::Result<bool> {
+        let (parents, name) = Self::split(path)?;
+        let root = self.root_fd()?;
+        let parent = ensure(&root, &parents)?;
+        let tmp = open_dir(&root, c".tmp")?;
+        let temp = fresh_temp(&tmp, bytes)?;
+        let linked = linkat(&tmp, &temp, &parent, &name, AtFlags::empty());
+        // The bytes are at the path or nowhere; the temporary name goes
+        // either way, and failing to remove it leaves only a stray file.
+        let _ = unlinkat(&tmp, &temp, AtFlags::empty());
+        match linked {
+            Ok(()) => {
+                fsync(&parent).map_err(io::Error::from)?;
+                Ok(true)
+            }
+            Err(Errno::EXIST) => Ok(false),
+            Err(error) => Err(io::Error::from(error)),
+        }
+    }
+
+    fn delete_at(&self, path: &str) -> io::Result<bool> {
+        let (parents, name) = Self::split(path)?;
+        let root = self.root_fd()?;
+        let parent = match descend(&root, &parents) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match unlinkat(&parent, &name, AtFlags::empty()) {
+            Ok(()) => {
+                fsync(&parent).map_err(io::Error::from)?;
+                Ok(true)
+            }
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(io::Error::from(error)),
+        }
+    }
+
+    fn rename_at(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from_parents, from_name) = Self::split(from)?;
+        let (to_parents, to_name) = Self::split(to)?;
+        let root = self.root_fd()?;
+        let from_dir = descend(&root, &from_parents).map_err(|error| link_error(from, error))?;
+        let to_dir = ensure(&root, &to_parents).map_err(|error| link_error(to, error))?;
+        renameat(&from_dir, &from_name, &to_dir, &to_name)
+            .map_err(io::Error::from)
+            .map_err(|error| link_error(to, error))?;
+        fsync(&to_dir).map_err(io::Error::from)?;
+        if from_parents != to_parents {
+            fsync(&from_dir).map_err(io::Error::from)?;
+        }
+        Ok(())
+    }
+
+    fn list_at(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let root = self.root_fd()?;
+        let dir = if prefix.is_empty() {
+            root
+        } else {
+            match descend(&root, &Self::parts(prefix)?) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
+        };
+        let mut out = Vec::new();
+        walk(&dir, prefix, &mut out)?;
+        if prefix.is_empty() {
+            out.retain(|path| !path.starts_with(".tmp/"));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn exists_at(&self, path: &str) -> io::Result<bool> {
+        let (parents, name) = Self::split(path)?;
+        let root = self.root_fd()?;
+        let parent = match descend(&root, &parents) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(meta) => {
+                let kind = FileType::from_raw_mode(meta.st_mode);
+                if kind == FileType::Symlink {
+                    return Err(io::Error::from_raw_os_error(Errno::LOOP.raw_os_error()));
+                }
+                Ok(kind == FileType::RegularFile)
+            }
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(io::Error::from(error)),
+        }
+    }
+}
+
+#[cfg(not(unix))]
 impl TileStore for PosixStore {
     fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.resolve_file(path)?) {
@@ -392,11 +812,21 @@ impl TileStore for PosixStore {
 /// A turn is a kernel lock on [`TURN`] under the root.
 impl SharedStore for PosixStore {
     fn turn(&self, wait: Duration) -> io::Result<StoreTurn> {
-        let path = self.resolve_file(TURN)?;
-        if let Some(parent) = path.parent() {
-            ensure_dir(parent)?;
+        #[cfg(unix)]
+        {
+            let root = self.root_fd()?;
+            ensure(&root, &[c".state".to_owned()]).map_err(|error| link_error(".state", error))?;
+            let path = self.root.join(TURN);
+            Ok(FileTurn::take(&path, wait)?.into())
         }
-        Ok(FileTurn::take(&path, wait)?.into())
+        #[cfg(not(unix))]
+        {
+            let path = self.resolve_file(TURN)?;
+            if let Some(parent) = path.parent() {
+                ensure_dir(parent)?;
+            }
+            Ok(FileTurn::take(&path, wait)?.into())
+        }
     }
 }
 
@@ -750,5 +1180,127 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert!(store.list("").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_not_followed() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), b"secret-bytes").unwrap();
+        let store = PosixStore::open(&root).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("secret")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("via")).unwrap();
+
+        let err = store.get("secret").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        let err = store.exists("secret").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(
+            store.get("secret").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!store.create_new("secret", b"nope").unwrap());
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
+        let err = store.get("via/secret").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        let err = store.put("via/planted", b"planted").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!outside.join("planted").exists());
+        let err = store.create_new("via/planted", b"planted").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!outside.join("planted").exists());
+        let err = store.delete("via/secret").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
+        let err = store.list("via").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+
+        store.put("secret", b"inside").unwrap();
+        assert_eq!(
+            store.get("secret").unwrap().as_deref(),
+            Some(&b"inside"[..])
+        );
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
+        assert!(store.exists("secret").unwrap());
+
+        store.put("tile/0/000", b"hash").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("tile/link")).unwrap();
+        let listed = store.list("tile").unwrap();
+        assert!(listed.iter().any(|path| path == "tile/link"), "{listed:?}");
+        assert!(listed.iter().any(|path| path == "tile/0/000"), "{listed:?}");
+        let err = store.get("tile/link").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        store.delete("tile/link").unwrap();
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret-bytes");
+        assert!(!root.join("tile/link").exists());
+
+        let err = store.rename("tile/0/000", "via/moved").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!outside.join("moved").exists());
+        assert_eq!(
+            store.get("tile/0/000").unwrap().as_deref(),
+            Some(&b"hash"[..])
+        );
+        assert!(store.get("../secret").is_err());
+        assert!(store.get("tile/./0/000").unwrap().is_some());
+        assert!(!store.delete("no/such").unwrap());
+        assert!(store.list("tile/0/000").unwrap().is_empty());
+        assert!(store.get("tile").is_err());
+        assert!(!store.exists("tile").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_does_not_follow_a_temporary_directory_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".tmp")).unwrap();
+        match PosixStore::open(&root) {
+            Ok(_) => panic!("open followed a symbolic link at .tmp"),
+            Err(err) => assert!(err.to_string().contains("symbolic link"), "{err}"),
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_does_not_follow_a_state_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let store = PosixStore::open(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".state")).unwrap();
+        match store.turn(Duration::from_millis(10)) {
+            Ok(_) => panic!("a turn followed a symbolic link at .state"),
+            Err(err) => assert!(err.to_string().contains("symbolic link"), "{err}"),
+        }
+        assert!(!outside.join("turn").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_a_link_is_still_the_store() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        let link = parent.path().join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = PosixStore::open(&link).unwrap();
+        store.put("tile/0/000", b"hash").unwrap();
+        assert_eq!(
+            store.get("tile/0/000").unwrap().as_deref(),
+            Some(&b"hash"[..])
+        );
+        assert_eq!(fs::read(real.join("tile/0/000")).unwrap(), b"hash");
+        std::os::unix::fs::symlink(parent.path().join("nope"), real.join("out")).unwrap();
+        let err = store.get("out").unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
     }
 }

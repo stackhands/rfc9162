@@ -5,6 +5,19 @@
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are what CI runs, on the toolchain `rust-toolchain.toml` pins.
 CI also runs `cargo publish --dry-run` for each crate, so a manifest that cannot be packaged fails before a tag exists.
 
+`pixi run formal` runs `formal/check.sh`, which runs the Lean 4 checks and the Temporal Logic of Actions checks.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+`TLA2TOOLS` names `tla2tools.jar`.
+From the top of the repository, pass that jar to the formal task:
+
+```sh
+TLA2TOOLS=/path/to/tla2tools.jar pixi run formal
+```
+
 ## Changelog entries
 
 Do not edit `CHANGELOG.md` in a pull request.

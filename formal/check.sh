@@ -33,10 +33,11 @@ lean_broken broken/InclusionSides.lean
 lean_broken broken/InclusionLeftover.lean
 lean_broken broken/ConsistencyRewrite.lean
 lean_broken broken/ConsistencySeed.lean
-if [ -e StorePath.lean ] || [ -e StorePath.tla ]; then
-  lean_ok StorePath.lean
-  lean_broken StorePath-broken.lean
-fi
+lean_ok StorePath.lean
+lean_broken StorePath-broken-link.lean
+lean_broken StorePath-broken-file.lean
+lean_ok DirSync.lean
+lean_broken DirSync-broken.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
@@ -81,7 +82,8 @@ tlc_broken AppendCheckpoint-broken-shrink.cfg CheckpointMonotone AppendCheckpoin
 tlc_broken AppendCheckpoint-broken-torn.cfg TornIsolated AppendCheckpoint-broken-torn
 tlc_broken AppendCheckpoint-broken-cleanup.cfg CleanupKeeps AppendCheckpoint-broken-cleanup
 tlc_broken AppendCheckpoint-broken-index.cfg StateCovered AppendCheckpoint-broken-index
-if [ -e formal/StorePath.lean ] || [ -e formal/StorePath.tla ]; then
-  tlc_ok StorePath.cfg StorePath StorePath.tla
-  tlc_broken StorePath-broken.cfg SymlinkIsNotRead StorePath-broken StorePath.tla
-fi
+tlc_ok StorePath.cfg StorePath StorePath.tla
+tlc_broken StorePath-broken-link.cfg SymlinkIsNotRead StorePath-broken-link StorePath.tla
+tlc_broken StorePath-broken-file.cfg FileIsRead StorePath-broken-file StorePath.tla
+tlc_ok DirSync.cfg DirSync DirSync.tla
+tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
