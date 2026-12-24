@@ -16,6 +16,7 @@ copy_rustdoc() {
     mkdir -p "$root/docs/build/html/api"
     cp -a "$target/doc/." "$root/docs/build/html/api/"
     cp "$root/docs/tools/api-index.html" "$root/docs/build/html/api/index.html"
+    python3 "$root/docs/tools/api_controls.py" "$root/docs/build/html/api"
 }
 
 if [[ "${1:-}" == "--rustdoc-only" ]]; then
