@@ -21,7 +21,8 @@ exporttest = { cmd = "python docs/tools/test_export.py" }
 sphinxbld = { cmd = "sphinx-build -W -n --keep-going -d docs/build/doctrees -b html docs/source docs/build/html", depends-on = ["mkrst"] }
 rustdoc = { cmd = "bash scripts/build-docs.sh --rustdoc-only", depends-on = ["sphinxbld"] }
 doccheck = { cmd = "python docs/tools/check_site.py docs/build/html --sources docs/orgmode --exempt changelog.html", depends-on = ["rustdoc"] }
-docbld = { depends-on = ["exporttest", "doccheck"] }
+test-api-controls = { cmd = "python docs/tools/test_api_controls.py" }
+docbld = { depends-on = ["exporttest", "test-api-controls", "doccheck"] }
 linkcheck = { cmd = "lychee --config lychee.toml --no-progress 'docs/build/html/**/*.html'" }
 docdel = { cmd = "rm -rf docs/build && git clean -fdX docs/source" }
 
