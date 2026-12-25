@@ -2614,7 +2614,9 @@ mod tests {
         fill(&writer, 20);
         let compact = {
             let writer = Arc::clone(&writer);
-            move || drop(writer.compact().unwrap())
+            move || {
+                writer.compact().unwrap();
+            }
         };
         meanwhile::at(Place::Pack, compact.clone());
         let mut reader = PackStore::open_read(&pack).unwrap();
