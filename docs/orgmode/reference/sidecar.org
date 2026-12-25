@@ -24,7 +24,7 @@ Each prints one line per result, except =prove=, which prints a JSON object.
 rfc9162-sidecar init         --dir DIR
 rfc9162-sidecar sync         --dir DIR [--skip NAME]... [--meta K=V]...
 rfc9162-sidecar snapshot     --dir DIR --key KEY.pem --origin ORIGIN
-rfc9162-sidecar history      --dir DIR PATH
+rfc9162-sidecar history      --dir DIR PATH [--last N]
 rfc9162-sidecar tree         --dir DIR [SIZE]
 rfc9162-sidecar diff         --dir DIR FROM TO
 rfc9162-sidecar blob         --dir DIR HEX [--out FILE]
@@ -41,6 +41,11 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
   For =verify=, =verify-proof= and =include= the checkpoint's origin has to be the name of a trusted key that signed it, as =snapshot= writes it; a checkpoint for another origin is status 1 even when the same key signed it.
 - =--note FILE=: signed checkpoint text of a child log.
 - =--since NOTE_FILE=: signed checkpoint text of this log that the caller saw before, such as the =checkpoint= value of an earlier proof. =verify= then also requires the pack's checkpoint to extend it: the same origin, and the same root at the same size or a larger tree whose consistency proof verifies. A pack rolled back to an older checkpoint, or holding another history, is status 1.
+- =--last N= applies to =history=.
+  It prints the newest N changes of PATH, oldest of those first.
+  N is a non-negative integer.
+  A value past the end of that path prints the whole history.
+  Without =--last=, =history= prints every change of PATH, oldest first.
 
 ** Subcommands and output
 
@@ -49,7 +54,7 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
 | =init= | =sidecar at DIR/.sidecar size SIZE= |
 | =sync= | One =added=, =changed=, or =deleted= line per path, then summary line with entry range and size; only regular files are recorded, each opened relative to its directory without following a symbolic link, so a link in the tree never brings bytes from outside =DIR= into the log |
 | =snapshot= | =snapshot ORIGIN size SIZE root HEX= (seals unsealed tail and signs checkpoint) |
-| =history= | Tab-separated lines oldest first: =INDEX  put  PATH  BLOBHEX  SIZE= (deletes omit blob/size) |
+| =history= | Tab-separated lines oldest first: =INDEX  put  PATH  BLOBHEX  SIZE= (deletes omit blob/size). =--last N= keeps the newest N of those lines, still oldest first. |
 | =tree= | One line per live path at =SIZE= (or current size if omitted), sorted by path, with tab-separated fields =PATH INDEX BLOBHEX SIZE=: the index of the entry that last recorded the path, the blob digest or =-= when there is none, and the size or =0= when there is none |
 | =diff= | Changes with index in =FROM..TO= (=TO= clamped to current size; skips manifest entries) |
 | =blob= | Raw bytes of blob =HEX= on stdout or =--out FILE=; bytes in the pack that do not hash to =HEX= are refused with status 1 and nothing is written |

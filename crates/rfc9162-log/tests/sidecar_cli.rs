@@ -819,3 +819,176 @@ fn include_refuses_a_child_checkpoint_for_another_origin_under_a_shared_key() {
     );
     assert!(ok(&cli(&["history", "--dir", s, "stacks/other"])).is_empty());
 }
+
+/// `--last N` prints the newest N changes of one path, oldest of those first.
+/// The pack is opened read-only. Omitting `--last` prints the whole history.
+#[test]
+fn history_last_prints_the_newest_changes_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(project.join("ssh")).unwrap();
+    let p = project.to_str().unwrap();
+    write(&project, "hosts", b"one\n");
+    write(&project, "ssh/sshd_config", b"Port 22\n");
+    ok(&cli(&["sync", "--dir", p]));
+    write(&project, "ssh/sshd_config", b"Port 2222\n");
+    ok(&cli(&["sync", "--dir", p]));
+    write(&project, "hosts", b"two\n");
+    ok(&cli(&["sync", "--dir", p]));
+    write(&project, "ssh/sshd_config", b"Port 443\n");
+    ok(&cli(&["sync", "--dir", p]));
+    std::fs::remove_file(project.join("ssh/sshd_config")).unwrap();
+    ok(&cli(&["sync", "--dir", p]));
+    write(&project, "ssh/sshd_config", b"Port 22\n");
+    ok(&cli(&["sync", "--dir", p]));
+
+    let full = ok(&cli(&["history", "--dir", p, "ssh/sshd_config"]));
+    let lines: Vec<&str> = full.lines().collect();
+    assert_eq!(lines.len(), 5, "{full}");
+    let indexes: Vec<u64> = lines
+        .iter()
+        .map(|line| line.split('\t').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(indexes.windows(2).all(|pair| pair[0] < pair[1]), "{full}");
+    assert!(lines[3].contains("\tdelete\tssh/sshd_config"), "{full}");
+    assert_eq!(lines[3].split('\t').count(), 3, "{full}");
+
+    let newest = ok(&cli(&[
+        "history",
+        "--dir",
+        p,
+        "--last",
+        "3",
+        "ssh/sshd_config",
+    ]));
+    assert_eq!(newest.lines().collect::<Vec<_>>(), lines[2..]);
+    assert!(!newest.contains("hosts"), "{newest}");
+
+    let one = ok(&cli(&[
+        "history",
+        "--last",
+        "1",
+        "--dir",
+        p,
+        "ssh/sshd_config",
+    ]));
+    assert_eq!(one.lines().collect::<Vec<_>>(), vec![lines[4]]);
+
+    let hosts = ok(&cli(&["history", "--dir", p, "hosts"]));
+    let host_lines: Vec<&str> = hosts.lines().collect();
+    assert_eq!(host_lines.len(), 2, "{hosts}");
+    let host_last = ok(&cli(&["history", "--dir", p, "hosts", "--last", "1"]));
+    assert_eq!(host_last.lines().collect::<Vec<_>>(), vec![host_lines[1]]);
+
+    assert_eq!(
+        ok(&cli(&[
+            "history",
+            "--dir",
+            p,
+            "--last",
+            "0",
+            "ssh/sshd_config"
+        ])),
+        ""
+    );
+    assert_eq!(
+        ok(&cli(&[
+            "history",
+            "--dir",
+            p,
+            "--last",
+            "9",
+            "ssh/sshd_config"
+        ])),
+        full
+    );
+    assert_eq!(ok(&cli(&["history", "--dir", p, "ssh/sshd_config"])), full);
+    assert!(ok(&cli(&["history", "--dir", p, "--last", "2", "missing"])).is_empty());
+
+    let pack = std::fs::read(project.join(".sidecar/pack")).unwrap();
+    let names = sidecar_names(&project);
+    ok(&cli(&[
+        "history",
+        "--dir",
+        p,
+        "--last",
+        "3",
+        "ssh/sshd_config",
+    ]));
+    assert_eq!(std::fs::read(project.join(".sidecar/pack")).unwrap(), pack);
+    assert_eq!(sidecar_names(&project), names);
+
+    let absent = dir.path().join("absent");
+    let missing_dir = cli(&[
+        "history",
+        "--dir",
+        absent.to_str().unwrap(),
+        "--last",
+        "1",
+        "hosts",
+    ]);
+    assert_eq!(missing_dir.status.code(), Some(1));
+    assert!(missing_dir.stdout.is_empty());
+    assert!(!absent.exists());
+
+    let fresh = dir.path().join("fresh");
+    let bad_number = cli(&[
+        "history",
+        "--dir",
+        fresh.to_str().unwrap(),
+        "--last",
+        "nope",
+        "hosts",
+    ]);
+    assert_eq!(bad_number.status.code(), Some(2));
+    assert!(bad_number.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad_number.stderr).contains("is not a number"),
+        "{}",
+        String::from_utf8_lossy(&bad_number.stderr)
+    );
+    assert!(!fresh.exists());
+
+    let bare = cli(&["history", "--dir", fresh.to_str().unwrap(), "--last"]);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bare.stderr).contains("--last needs a value"),
+        "{}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    assert!(!fresh.exists());
+
+    let needs_path = cli(&["history", "--dir", p, "--last", "1"]);
+    assert_eq!(needs_path.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&needs_path.stderr).contains("history needs a PATH"),
+        "{}",
+        String::from_utf8_lossy(&needs_path.stderr)
+    );
+
+    let unknown = cli(&["sync", "--dir", p, "--last", "1"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("unknown flag --last"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    assert_eq!(std::fs::read(project.join(".sidecar/pack")).unwrap(), pack);
+
+    let tree_flag = cli(&["tree", "--dir", p, "--last", "1"]);
+    assert_eq!(tree_flag.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&tree_flag.stderr).contains("unknown flag --last"),
+        "{}",
+        String::from_utf8_lossy(&tree_flag.stderr)
+    );
+}
+
+fn sidecar_names(project: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(project.join(".sidecar"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
