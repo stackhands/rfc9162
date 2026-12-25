@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   tag:
-    uses: stackhands/.github/.github/workflows/release-tag.yml@7189dd95a7ce3a9d205ac6550e6f61c969262bb8 # main
+    uses: stackhands/.github/.github/workflows/release-tag.yml@3a6e71bfc27ba019d768fbd91511a2feb149cd07 # main
 
   crates:
     needs: tag
@@ -26,6 +26,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: stackhands/.github/.github/actions/publish-crates@7189dd95a7ce3a9d205ac6550e6f61c969262bb8 # main
+      - uses: stackhands/.github/.github/actions/publish-crates@3a6e71bfc27ba019d768fbd91511a2feb149cd07 # main
         with:
           crates: rfc9162 rfc9162-tiles rfc9162-log
