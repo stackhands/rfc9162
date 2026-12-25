@@ -64,7 +64,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::store::{ensure_dir, PosixStore, TileStore};
+use crate::store::{ensure_dir, unless_gone, PosixStore, TileStore};
 use crate::turn::{
     beside, busy, see_others, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD,
 };
@@ -1168,11 +1168,14 @@ fn identity_of(path: &Path) -> io::Result<PathBuf> {
         return Ok(canon);
     }
     let parent = canon.parent().unwrap_or(Path::new("."));
+    let entries = fs::read_dir(parent)?.collect::<io::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    crate::meanwhile::reached(crate::meanwhile::Place::Names);
     let mut names = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
+    for entry in entries {
         let child = entry.path();
-        if !fs::symlink_metadata(&child)?.is_file() {
+        // The temporary file of another writer can be gone by now.
+        if !unless_gone(fs::symlink_metadata(&child))?.is_some_and(|meta| meta.is_file()) {
             continue;
         }
         let Ok(other) = file_id_path(&child) else {
@@ -2072,6 +2075,8 @@ fn resync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::meanwhile::{self, Place};
 
     fn body(i: usize) -> Vec<u8> {
         format!(
@@ -2533,6 +2538,22 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// The directory of a pack with a second name is searched for it, and
+    /// other writers put temporary files there and remove them.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_with_two_names_opens_while_a_temporary_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let [pack, also] = ["pack", "also"].map(|name| dir.path().join(name));
+        drop(PackStore::open(&pack).unwrap());
+        fs::hard_link(&pack, &also).unwrap();
+        let (temp, _) = create_temp(&pack, "locking").unwrap();
+        meanwhile::at(Place::Names, move || fs::remove_file(temp).unwrap());
+        let opened = PackStore::open_shared(&also);
+        assert_eq!(opened.err().map(|e| e.to_string()), None);
+        assert_eq!(meanwhile::left(), 0);
     }
 
     #[test]

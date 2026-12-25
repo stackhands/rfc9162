@@ -488,8 +488,7 @@ fn fresh_temp(tmp: &OwnedFd, bytes: &[u8]) -> io::Result<CString> {
 
 /// What a look at a name from a directory found: nothing when another writer
 /// removed it after the names in the directory were read.
-#[cfg(unix)]
-fn unless_gone<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+pub(crate) fn unless_gone<T>(found: io::Result<T>) -> io::Result<Option<T>> {
     match found {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         found => found.map(Some),
