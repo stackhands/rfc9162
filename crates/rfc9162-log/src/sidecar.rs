@@ -114,6 +114,34 @@ pub fn last_entries<T>(oldest_first: &[T], n: u64) -> &[T] {
     &oldest_first[len - keep..]
 }
 
+/// Whether `path` lies below the directory `dir`.
+///
+/// `path` lies below `dir` when it starts with `dir` followed by `/`.
+/// `dir` itself and a sibling that only shares its prefix, such as `sshd/x` for `ssh`, do not lie below it.
+#[must_use]
+pub fn is_below(path: &str, dir: &str) -> bool {
+    matches!(path.strip_prefix(dir), Some(rest) if rest.starts_with('/'))
+}
+
+/// The rows of `tree` whose paths lie below `dir`, in the order of `tree`.
+///
+/// A row stays when [`is_below`] holds for its path.
+/// Every selected path lies below `dir`, and every row whose path lies below `dir` is selected.
+#[must_use]
+pub fn under_dir<T>(mut tree: BTreeMap<String, T>, dir: &str) -> BTreeMap<String, T> {
+    tree.retain(|path, _| is_below(path, dir));
+    tree
+}
+
+/// Checks `path` against the sidecar path rule: relative, with no empty, dot or dot-dot component and no trailing slash.
+///
+/// # Errors
+///
+/// Returns [`Error::Tree`] when `path` breaks that rule.
+pub fn check_sidecar_path(path: &str) -> Result<(), Error> {
+    check_path(path)
+}
+
 fn check_path(path: &str) -> Result<(), Error> {
     if path.is_empty()
         || path.starts_with('/')
@@ -722,5 +750,102 @@ mod last_entries_tests {
         let disordered = [50u64, 10, 40];
         assert_eq!(last_entries(&disordered, 2), &[10, 40]);
         is_newest_suffix(&disordered, 2);
+    }
+}
+
+#[cfg(test)]
+mod under_dir_tests {
+    use super::{check_sidecar_path, is_below, under_dir};
+    use std::collections::BTreeMap;
+
+    fn tree(paths: &[&str]) -> BTreeMap<String, u64> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((*p).to_string(), u64::try_from(i).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_path_below_starts_with_the_directory_and_a_slash() {
+        assert!(is_below("ssh/sshd_config", "ssh"));
+        assert!(is_below("ssh/keys/id", "ssh"));
+        assert!(is_below("ssh/keys/id", "ssh/keys"));
+        assert!(!is_below("ssh", "ssh"));
+        assert!(!is_below("sshd/x", "ssh"));
+        assert!(!is_below("hosts", "ssh"));
+        assert!(!is_below("ssh/keys", "ssh/keys/id"));
+        assert!(is_below("easyconfigs/g/GCC/1.eb", "easyconfigs/g"));
+        assert!(!is_below("easyconfigs/gcc/1.eb", "easyconfigs/g"));
+        assert!(!is_below("software-extra/x", "software"));
+        assert!(is_below("café/menu", "café"));
+        assert!(!is_below("cafés/menu", "café"));
+    }
+
+    #[test]
+    fn the_selection_keeps_every_row_below_in_tree_order() {
+        let all = tree(&[
+            "hosts",
+            "ssh",
+            "ssh/keys/id",
+            "ssh/sshd_config",
+            "sshd/x",
+            "sshx",
+        ]);
+        let below = under_dir(all.clone(), "ssh");
+        let paths: Vec<&str> = below.keys().map(String::as_str).collect();
+        assert_eq!(paths, vec!["ssh/keys/id", "ssh/sshd_config"]);
+        for (path, value) in &below {
+            assert_eq!(all.get(path), Some(value));
+        }
+        for path in all.keys() {
+            assert_eq!(below.contains_key(path), is_below(path, "ssh"));
+        }
+        assert!(under_dir(all.clone(), "missing").is_empty());
+        assert!(under_dir(all, "hosts").is_empty());
+        assert!(under_dir(BTreeMap::<String, u64>::new(), "ssh").is_empty());
+    }
+
+    #[test]
+    fn the_selection_takes_the_one_block_below_a_directory() {
+        let all = tree(&[
+            "easyconfigs",
+            "easyconfigs/g",
+            "easyconfigs/g.old/x",
+            "easyconfigs/g/GCC/1.eb",
+            "easyconfigs/g/binutils.eb",
+            "easyconfigs/g0/x",
+            "easyconfigs/gcc/1.eb",
+            "easyconfigs/h/Foo.eb",
+        ]);
+        let below = under_dir(all.clone(), "easyconfigs/g");
+        let paths: Vec<&str> = below.keys().map(String::as_str).collect();
+        assert_eq!(
+            paths,
+            vec!["easyconfigs/g/GCC/1.eb", "easyconfigs/g/binutils.eb"]
+        );
+        let wide = under_dir(all, "easyconfigs");
+        assert_eq!(wide.len(), 7);
+        assert!(!wide.contains_key("easyconfigs"));
+    }
+
+    #[test]
+    fn the_directory_follows_the_sidecar_path_rule() {
+        for good in ["ssh", "ssh/keys", "a.b", "...", "a/..b"] {
+            assert!(check_sidecar_path(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "/ssh",
+            "ssh/",
+            "ssh//keys",
+            ".",
+            "..",
+            "ssh/./a",
+            "ssh/../a",
+        ] {
+            assert!(check_sidecar_path(bad).is_err(), "{bad:?}");
+        }
     }
 }

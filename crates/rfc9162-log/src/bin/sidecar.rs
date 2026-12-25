@@ -7,7 +7,7 @@
 //! rfc9162-sidecar sync    --dir DIR [--skip NAME]... [--meta K=V]...
 //! rfc9162-sidecar snapshot --dir DIR --key KEY.pem --origin ORIGIN
 //! rfc9162-sidecar history --dir DIR PATH [--last N]
-//! rfc9162-sidecar tree    --dir DIR [SIZE]
+//! rfc9162-sidecar tree    --dir DIR [SIZE] [--under DIRPATH]
 //! rfc9162-sidecar diff    --dir DIR FROM TO
 //! rfc9162-sidecar blob    --dir DIR HEX [--out FILE]
 //! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--proof FILE] [--meta K=V]...
@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::SigningKey;
 use rfc9162_log::{
-    sidecar::{last_entries, sidecar_keys},
+    sidecar::{check_sidecar_path, last_entries, sidecar_keys, under_dir},
     store::{tiles_keys, Index, MANIFEST_MAGIC},
     Change, Op, Sidecar,
 };
@@ -62,6 +62,7 @@ enum Command {
     },
     Tree {
         size: Option<u64>,
+        under: Option<String>,
     },
     Diff {
         from: u64,
@@ -118,11 +119,13 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
     let mut since = None;
     let mut last = None;
+    let mut under = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value("--dir")?)),
             "--last" if name == "history" => last = Some(value("--last")?),
+            "--under" if name == "tree" => under = Some(value("--under")?),
             "--key" => key = Some(PathBuf::from(value("--key")?)),
             "--origin" => origin = Some(value("--origin")?),
             "--note" => note = Some(PathBuf::from(value("--note")?)),
@@ -188,8 +191,16 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                     rest[1]
                 ));
             }
+            if let Some(dirpath) = &under {
+                check_sidecar_path(dirpath).map_err(|_| {
+                    format!(
+                        "--under {dirpath:?} is not a sidecar path: relative, with no empty, dot or dot-dot component and no trailing slash"
+                    )
+                })?;
+            }
             Command::Tree {
                 size: rest.first().map(|t| number("SIZE", t)).transpose()?,
+                under,
             }
         }
         "diff" => match rest.as_slice() {
@@ -456,7 +467,7 @@ fn run(args: &Args) -> Result<(), String> {
             }
             return Ok(());
         }
-        Command::Tree { size } => {
+        Command::Tree { size, under } => {
             let store = open_read(dir)?;
             let mut tree: BTreeMap<String, (u64, Change)> = BTreeMap::new();
             for (index, change) in read_diff(&store, 0, *size)? {
@@ -470,6 +481,10 @@ fn run(args: &Args) -> Result<(), String> {
                     Op::Checkpoint => {}
                 }
             }
+            let tree = match under {
+                Some(dirpath) => under_dir(tree, dirpath),
+                None => tree,
+            };
             for (path, (index, change)) in tree {
                 writeln!(
                     out,
