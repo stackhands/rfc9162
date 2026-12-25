@@ -1310,6 +1310,24 @@ mod tests {
         assert_eq!(writer.append(b"this").unwrap(), 1);
     }
 
+    /// The writer keeps only the widest partial tile. The one of the reader's
+    /// size is gone, and the wider one goes while the reader looks for it.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_reader_finds_its_entries_while_a_writer_widens_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || PosixStore::open(dir.path()).unwrap();
+        let mut writer = Writer::open(open(), no_keys()).unwrap();
+        writer.append(b"first").unwrap();
+        let reader = Reader::open(open(), no_keys()).unwrap();
+        writer.append(b"second").unwrap();
+        meanwhile::at(Place::Names, move || {
+            writer.append(b"third").unwrap();
+        });
+        assert_eq!(reader.get(0).unwrap(), Some(b"first".to_vec()));
+        assert_eq!(meanwhile::left(), 0);
+    }
+
     #[cfg(all(unix, not(target_os = "solaris")))]
     #[test]
     fn a_log_whose_directory_is_gone_is_not_opened() {

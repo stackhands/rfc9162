@@ -1,3 +1,4 @@
 Writers that open a new log directory at the same time each get their turn on macOS as well.
 `PosixStore::turn` opens the files a turn locks, creates one that is missing in a call of its own, and looks again when another writer was first.
+`PosixStore::list` leaves out what another writer removes during the listing, so a `Reader` at an earlier size finds its entries while a writer appends.
 A log directory that does not exist is still an error.

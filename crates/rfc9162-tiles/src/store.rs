@@ -486,6 +486,17 @@ fn fresh_temp(tmp: &OwnedFd, bytes: &[u8]) -> io::Result<CString> {
     }
 }
 
+/// What a look at a name from a directory found: nothing when another writer
+/// removed it after the names in the directory were read.
+#[cfg(unix)]
+fn unless_gone<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        found => found.map(Some),
+    }
+}
+
+/// Every file below `dir`, with `prefix` before its path.
 #[cfg(unix)]
 fn walk(dir: &OwnedFd, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
     let mut names = Vec::new();
@@ -496,6 +507,8 @@ fn walk(dir: &OwnedFd, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
             names.push(name.to_owned());
         }
     }
+    #[cfg(test)]
+    crate::meanwhile::reached(crate::meanwhile::Place::Names);
     for name in names {
         let text = name.to_string_lossy().into_owned();
         let path = if prefix.is_empty() {
@@ -503,11 +516,14 @@ fn walk(dir: &OwnedFd, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
         } else {
             format!("{prefix}/{text}")
         };
-        let listed =
-            statat(dir, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        let listed = statat(dir, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW);
+        let Some(listed) = unless_gone(listed.map_err(io::Error::from))? else {
+            continue;
+        };
         if FileType::from_raw_mode(listed.st_mode) == FileType::Directory {
-            let child = open_dir(dir, name.as_c_str())?;
-            walk(&child, &path, out)?;
+            if let Some(child) = unless_gone(open_dir(dir, name.as_c_str()))? {
+                walk(&child, &path, out)?;
+            }
         } else {
             out.push(path);
         }
@@ -991,6 +1007,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use super::*;
+    #[cfg(unix)]
+    use crate::meanwhile::{self, Place};
 
     #[test]
     fn two_handles_on_one_root_never_share_a_temporary_file() {
@@ -1432,6 +1450,26 @@ mod tests {
             release.send(()).unwrap();
             assert!(!both, "two writers held the turn at once");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_another_writer_removes_during_a_listing_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PosixStore::open(dir.path()).unwrap();
+        for path in ["a/1", "a/2", "b/3"] {
+            store.put(path, b"x").unwrap();
+        }
+        // Once the names in the root are read, a directory goes.
+        let gone = dir.path().join("b");
+        meanwhile::at(Place::Names, move || fs::remove_dir_all(gone).unwrap());
+        assert_eq!(store.list("").unwrap(), ["a/1", "a/2"]);
+        let other = store.clone();
+        meanwhile::at(Place::Names, move || {
+            assert!(other.delete("a/1").unwrap());
+        });
+        assert_eq!(store.list("a").unwrap(), ["a/2"]);
+        assert_eq!(meanwhile::left(), 0);
     }
 
     #[cfg(unix)]

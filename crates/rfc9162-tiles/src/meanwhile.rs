@@ -19,6 +19,8 @@ pub(crate) enum Place {
     /// The kernel found no file at the name, and creates one next.
     #[cfg(all(unix, not(target_os = "solaris")))]
     Create,
+    /// The names in a directory were read, and each is looked up next.
+    Names,
 }
 
 type Step = Box<dyn FnOnce()>;
