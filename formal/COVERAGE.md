@@ -113,6 +113,22 @@ A replacement of `.state` after `turn` returns is outside this bound.
 Two writers can then hold the turn, as on develop.
 The eight-step check keeps one copy of each reached state.
 
+## The file a turn locks
+
+`formal/TurnFile.lean` and `formal/TurnFile.tla` cover `open_turn_at` and `look_again` in `crates/rfc9162-tiles/src/turn.rs`.
+`formal/StorePath.tla` opens that file in one step, so no other opener comes in between.
+Here an opener looks for the file, and creates it in a second step when there is none.
+Between the two another opener can create the file, and somebody can remove the directory.
+`no_opener_begins_missing` and `missing_means_gone` say an opener is told that there is no such file only when the directory is gone.
+`missing_means_gone` checks each step from each state, so it holds after any number of steps.
+`formal/TurnFile-broken-create.lean` opens or creates in one call as the kernel of macOS does it, and `missing_means_gone` fails.
+`MissingMeansGone` says the same as `missing_means_gone`.
+`TwoLooks` says an opener looks for the file at most twice.
+`formal/TurnFile.cfg` creates the file in a call of its own, and both invariants hold.
+`formal/TurnFile-broken-create.cfg` opens or creates in one call, and `MissingMeansGone` fails.
+`formal/TurnFile-broken-gone.cfg` looks again when the directory is gone, and `TwoLooks` fails.
+The bound is two openers, one file and one removal of the directory.
+
 ## New directories
 
 `formal/DirSync.lean` and `formal/DirSync.tla` cover `ensure` in `crates/rfc9162-tiles/src/store.rs`.

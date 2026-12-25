@@ -39,6 +39,8 @@ lean_broken StorePath-broken-file.lean
 lean_broken StorePath-broken-swap.lean
 lean_broken StorePath-broken-follow.lean
 lean_broken StorePath-broken-turn.lean
+lean_ok TurnFile.lean
+lean_broken TurnFile-broken-create.lean
 lean_ok DirSync.lean
 lean_broken DirSync-broken.lean
 lean_ok SplitPoint.lean
@@ -98,6 +100,9 @@ tlc_ok StorePath-swap.cfg StorePath-swap StorePath.tla
 tlc_broken StorePath-broken-swap.cfg NoOutsideFile StorePath-broken-swap StorePath.tla
 tlc_ok StorePath-turn.cfg StorePath-turn StorePath.tla
 tlc_broken StorePath-broken-turn.cfg OneTurn StorePath-broken-turn StorePath.tla
+tlc_ok TurnFile.cfg TurnFile TurnFile.tla
+tlc_broken TurnFile-broken-create.cfg MissingMeansGone TurnFile-broken-create TurnFile.tla
+tlc_broken TurnFile-broken-gone.cfg TwoLooks TurnFile-broken-gone TurnFile.tla
 tlc_ok DirSync.cfg DirSync DirSync.tla
 tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
 tlc_ok SplitPoint.cfg SplitPoint SplitPoint.tla
