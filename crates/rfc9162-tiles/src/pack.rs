@@ -47,10 +47,11 @@
 //!
 //! Readers open the pack without a lock and see every record whose digest
 //! holds; a reader re-reads the tail before each operation, so it sees what a
-//! writer has appended since, and reopens the pack after a compaction. An
-//! error that says the file is missing, stale, or not a pack is tried again
-//! until [`PackStore::set_read_retry`], and an error that stays is returned
-//! with that error as its cause.
+//! writer has appended since, and reopens the pack after a compaction. A pack
+//! that is compacted while it is read is read again. An error that says the
+//! file is missing, stale, or not a pack is tried again until
+//! [`PackStore::set_read_retry`], and an error that stays is returned with
+//! that error as its cause.
 
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -66,7 +67,7 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{ensure_dir, unless_gone, PosixStore, TileStore};
 use crate::turn::{
-    beside, busy, see_others, wait_for, FileTurn, SharedStore, StoreTurn, TURN_WORD,
+    beside, busy, see_others, wait_for, Attempts, FileTurn, SharedStore, StoreTurn, TURN_WORD,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -270,16 +271,25 @@ impl PackStore {
     }
 
     /// Opens the pack at `path` for reading, without a lock. The pack must
-    /// exist.
+    /// exist. One that is compacted while it is read is read again, for up to
+    /// [`SHARED_LOCK_WAIT`].
     pub fn open_read(path: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::open_with(identity_of(&path.into())?, false)
+        let path = path.into();
+        let mut attempts = Attempts::over(SHARED_LOCK_WAIT);
+        loop {
+            match Self::open_with(identity_of(&path)?, false) {
+                Err(e) if replaced(&e) && attempts.pause() => {}
+                opened => return opened,
+            }
+        }
     }
 
-    /// How long this handle retries an error a compaction on another machine
-    /// passes through: the file is missing, the handle is stale, or the file
-    /// just opened is not a pack. The default is [`SHARED_LOCK_WAIT`].
-    /// [`Duration::ZERO`] tries once. The error that stays is returned with
-    /// the error from the file system as its cause.
+    /// How long this handle retries an error a compaction passes through: the
+    /// file was replaced while it was read, or, on another machine, the file
+    /// is missing, the handle is stale, or the file just opened is not a pack.
+    /// The default is [`SHARED_LOCK_WAIT`]. [`Duration::ZERO`] tries once. The
+    /// error that stays is returned with the error from the file system as its
+    /// cause.
     pub fn set_read_retry(&mut self, wait: Duration) {
         self.read_retry = wait;
     }
@@ -796,6 +806,8 @@ fn load(path: &Path, writer: bool) -> io::Result<Inner> {
     if writer {
         sync_parent(path)?;
     }
+    #[cfg(test)]
+    crate::meanwhile::reached(crate::meanwhile::Place::Pack);
     same_file(path, &inner.file)?;
     Ok(inner)
 }
@@ -1306,25 +1318,32 @@ fn file_id_file(file: &File) -> io::Result<FileId> {
     }
 }
 
+const REPLACED: &str = "pack file changed while it was opened";
+
 /// The open file is the one `path` names now. A replacement between the
 /// lookup and the open is refused rather than locked under the old name.
 fn same_file(path: &Path, file: &File) -> io::Result<()> {
     let named = file_id_path(path)?;
     let open = file_id_file(file)?;
     if named.dev != open.dev || named.ino != open.ino {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "pack file changed while it was opened",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, REPLACED));
     }
     Ok(())
 }
 
-/// An error a reader can see for a moment after another machine compacts
-/// the pack: the name is gone, the handle is stale, or the new file was
-/// caught before its magic was written.
+/// Whether a compaction replaced the pack while it was read. The pack at the
+/// path now holds the same paths and is read in its place.
+fn replaced(err: &io::Error) -> bool {
+    err.to_string() == REPLACED
+}
+
+/// An error a reader can see for a moment after a compaction: the pack was
+/// replaced while it was read, or, after one on another machine, the name is
+/// gone, the handle is stale, or the new file was caught before its magic was
+/// written.
 fn passing(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound
+    replaced(err)
+        || err.kind() == io::ErrorKind::NotFound
         || err.kind() == io::ErrorKind::StaleNetworkFileHandle
         || err.to_string().contains("is not a pack")
 }
@@ -2075,7 +2094,6 @@ fn resync(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::meanwhile::{self, Place};
 
     fn body(i: usize) -> Vec<u8> {
@@ -2583,6 +2601,37 @@ mod tests {
             reader.get("outer-key").unwrap().as_deref(),
             Some(&b"outer-value"[..])
         );
+    }
+
+    /// A reader holds no lock, so the pack can be compacted while it reads the
+    /// records: when it opens the pack, and when it opens the one that an
+    /// earlier compaction left.
+    #[test]
+    fn a_pack_that_is_compacted_while_it_is_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let writer = Arc::new(PackStore::open_shared(&pack).unwrap());
+        fill(&writer, 20);
+        let compact = {
+            let writer = Arc::clone(&writer);
+            move || drop(writer.compact().unwrap())
+        };
+        meanwhile::at(Place::Pack, compact.clone());
+        let mut reader = PackStore::open_read(&pack).unwrap();
+        assert_eq!(meanwhile::left(), 0);
+        check(&reader, 20);
+
+        compact();
+        meanwhile::at(Place::Pack, compact.clone());
+        check(&reader, 20);
+        assert_eq!(meanwhile::left(), 0);
+
+        reader.set_read_retry(Duration::ZERO);
+        compact();
+        meanwhile::at(Place::Pack, compact);
+        let err = reader.get("moved/two").unwrap_err();
+        assert_eq!(err.to_string(), REPLACED);
+        check(&reader, 20);
     }
 
     #[test]

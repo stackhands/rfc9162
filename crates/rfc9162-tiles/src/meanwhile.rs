@@ -21,6 +21,8 @@ pub(crate) enum Place {
     Create,
     /// The names in a directory were read, and each is looked up next.
     Names,
+    /// The records of a pack were read, and its path is looked up next.
+    Pack,
 }
 
 type Step = Box<dyn FnOnce()>;
