@@ -3,15 +3,8 @@ name: release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-  # Writes the release for the tag this run was started from. Start it
-  # from that tag. If `tag` is set it has to be the same name:
-  # gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+  # Start it from a tag: gh workflow run release.yml --ref vX.Y.Z
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Must equal the tag ref this run was started from"
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -20,7 +13,11 @@ env:
   TAG: ${{ github.ref_name }}
 
 jobs:
+  tag:
+    uses: stackhands/.github/.github/workflows/release-tag.yml@7189dd95a7ce3a9d205ac6550e6f61c969262bb8 # main
+
   build:
+    needs: tag
     strategy:
       fail-fast: false
       matrix:
@@ -33,40 +30,12 @@ jobs:
             runs_on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 25
-    # The build runs in the `release` environment, so a reviewer admits the
-    # tag before any compile. The environment's tag rule is a repository
-    # setting, outside the reach of a workflow file edited on the tag.
+    # A reviewer admits the tag before any compile.
     environment: release
     steps:
-      - name: The tag names a release
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -eu
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$TAG" ]; then
-            echo "::error::inputs.tag ($INPUT_TAG) differs from $TAG"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
-      - name: The tagged commit is this version on main
-        run: |
-          set -eu
-          git fetch --no-tags origin main
-          commit=$(git rev-parse 'HEAD^{commit}')
-          if ! git merge-base --is-ancestor "$commit" origin/main; then
-            echo "::error::tag $TAG points at $commit, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
-            exit 1
-          fi
-          crate=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [ "v$crate" != "$TAG" ]; then
-            echo "::error::Cargo.toml says $crate and the tag says $TAG"
-            exit 1
-          fi
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.97.1
@@ -90,72 +59,15 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # The job that writes the release runs in the `release` environment: its
-    # required reviewer and tag rule are repository settings, outside the
-    # reach of a workflow file edited on the tagged commit.
+    timeout-minutes: 30
+    # The required reviewer and the tag rule of the environment are settings of the
+    # repository. An edited workflow on a tagged commit cannot change them.
     environment: release
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - name: The tag names a release
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -eu
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$TAG" ]; then
-            echo "::error::inputs.tag ($INPUT_TAG) differs from $TAG"
-            exit 1
-          fi
-      # Full history: the ancestry check below needs origin/main.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: stackhands/.github/.github/actions/release@7189dd95a7ce3a9d205ac6550e6f61c969262bb8 # main
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      # A release is cut from reviewed history only. This step catches a tag
-      # pushed on the wrong commit by mistake; a tag on a commit that edits
-      # this file can drop the step, which is what the tag ruleset and the
-      # `release` environment are for (CONTRIBUTING.md).
-      - name: The tagged commit is this version on main
-        run: |
-          set -eu
-          git fetch --no-tags origin main
-          commit=$(git rev-parse 'HEAD^{commit}')
-          if ! git merge-base --is-ancestor "$commit" origin/main; then
-            echo "::error::tag $TAG points at $commit, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
-            exit 1
-          fi
-          crate=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [ "v$crate" != "$TAG" ]; then
-            echo "::error::Cargo.toml says $crate and the tag says $TAG"
-            exit 1
-          fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Write SHA256SUMS
-        run: |
-          set -eu
-          (cd dist && sha256sum rfc9162-sidecar-*-linux-musl > SHA256SUMS)
-          cat dist/SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*
-      # Library crates (rfc9162, rfc9162-tiles, rfc9162-log) are published on
-      # crates.io; this release attaches the static rfc9162-sidecar binaries.
-      - name: Release notes from the changelog
-        run: |
-          awk -v v="${TAG#v}" '$0 ~ "^## "v {p=1; next} /^## /{if(p) exit} p' CHANGELOG.md > notes.md
-          test -s notes.md || echo "See CHANGELOG.md." > notes.md
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          tag_name: ${{ env.TAG }}
-          body_path: notes.md
-          files: |
-            dist/rfc9162-sidecar-*-linux-musl
-            dist/SHA256SUMS
+          artifacts: rfc9162-sidecar-*
