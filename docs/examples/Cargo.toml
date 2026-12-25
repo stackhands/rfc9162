@@ -10,7 +10,7 @@ description = "Runnable examples for the rfc9162 documentation"
 [dependencies]
 rfc9162.workspace = true
 rfc9162-tiles.workspace = true
-rfc9162-log = { path = "../../crates/rfc9162-log" }
+rfc9162-log.workspace = true
 ed25519-dalek.workspace = true
 pkcs8 = { version = "0.11", features = ["pem"] }
 tempfile.workspace = true
