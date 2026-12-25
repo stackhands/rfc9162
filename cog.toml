@@ -1,19 +1,13 @@
 # Cocogitto release configuration for rfc9162.
-# Note: Python `cogapp` is also used by CI (`cog --check @cogfiles.txt`);
-# pre_bump_hooks keep the [workspace.dependencies] pins in sync with
-# [workspace.package] version.
 tag_prefix = "v"
 ignore_merge_commits = true
 ignore_fixup_commits = true
-# CHANGELOG.md is built by towncrier from changelog.d/.
+# CHANGELOG.md is built by towncrier from changelog.d/, in the hook.
 disable_changelog = true
 branch_whitelist = ["chore/release-*", "main"]
 
 pre_bump_hooks = [
-    "sed -i 's/^version = \"[0-9.]*\"$/version = \"{{version}}\"/' Cargo.toml",
-    "sed -i 's/version = \"[0-9.]*\" }$/version = \"{{version}}\" }/' Cargo.toml",
-    "cargo update --workspace --offline",
-    "towncrier build --version {{version}} --yes",
+  "uv run -q https://raw.githubusercontent.com/stackhands/.github/7189dd95a7ce3a9d205ac6550e6f61c969262bb8/tools/release/prepare.py {{version}}",
 ]
 
 [commit_types]

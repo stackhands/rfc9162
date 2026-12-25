@@ -38,10 +38,9 @@ TLA2TOOLS=/path/to/tla2tools.jar pixi run formal
 Do not edit =CHANGELOG.md= directly in a pull request.
 Add a fragment under =changelog.d/= named =<PR-number>.<type>.md= (or =+<branch>.<type>.md= before a PR exists), where =<type>= is one of =feature=, =bugfix=, =doc=, =removal=, or =misc=.
 Write one Markdown bullet body without a leading dash.
-=towncrier build --version X.Y.Z= collects fragments into =CHANGELOG.md= at release time.
+A release collects the fragments into =CHANGELOG.md=.
 
-** Version pinning and releases
+** Releases
 
-The workspace version lives once under =[workspace.package]= in =Cargo.toml=.
-After changing it, synchronize the =[workspace.dependencies]= pin with =cog -r @cogfiles.txt= (from =cogapp=), run =towncrier build --version X.Y.Z=, commit the manifest, lockfile, and changelog, and tag =vX.Y.Z=.
-The three crates publish together in dependency order: =rfc9162=, =rfc9162-tiles=, and =rfc9162-log=.
+The three crates release together at the version of the workspace.
+The [[https://github.com/stackhands/.github/blob/main/RELEASING.md][release guide]] of the stackhands tools has the steps.

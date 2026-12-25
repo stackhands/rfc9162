@@ -25,35 +25,14 @@ Add one fragment per change under `changelog.d/` instead, named `<PR number>.<ty
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 Write the entry as one Markdown bullet body, one sentence per line, with no leading dash.
-At release time `towncrier build --version X.Y.Z` collects the fragments into `CHANGELOG.md` and removes them.
-CI runs `towncrier build --draft --version V`, with V the workspace version in `Cargo.toml`, and fails a fragment whose name is not one of those types.
-
-## Versions
-
-The version is written by hand once, in `[workspace.package]` in `Cargo.toml`.
-The `rfc9162` pin under `[workspace.dependencies]` is a cogapp block that follows it: after changing the version run `cog -r @cogfiles.txt` (cogapp, not cocogitto; both install a command named `cog`).
-CI runs `cog --check @cogfiles.txt` and fails a pin that has drifted.
+A release collects the fragments into `CHANGELOG.md` and removes them.
+CI fails a fragment whose name has another type.
 
 ## Releases
 
-The three crates release together at the workspace version.
+The [release guide](https://github.com/stackhands/.github/blob/main/RELEASING.md) has the steps.
+`main` takes changes from pull requests only, so a release gets a branch `chore/release-X.Y.Z`.
+The three crates release together at the version of the workspace.
 
-1. Set the version in `Cargo.toml` and run `cog -r @cogfiles.txt`.
-2. `towncrier build --version X.Y.Z`, then commit the manifest, the lockfile and the changelog.
-3. Tag `vX.Y.Z` and push the tag.
-
-The publish workflow checks that the tag is the workspace version, then publishes `rfc9162`, `rfc9162-tiles` and `rfc9162-log` in that order.
-It takes its token from crates.io Trusted Publishing; while the repository is not configured there, the run says so and the three crates are published by hand, in that order, with `cargo publish --locked -p CRATE` from the tag's checkout.
-The release workflow writes a GitHub release whose notes are that version's changelog section.
-
-### What protects a release
-
-Both workflows start with an ancestry check: the tagged commit must be an ancestor of `main`, or nothing is published.
-The check stops a tag pushed on the wrong commit by mistake.
-It does not stop a person with write access who tags a commit carrying its own edited workflow: the workflow that runs is the one in the tagged commit, and that copy can drop the check.
-Repository settings cover that case:
-
-- a tag ruleset on `v*` that restricts who creates, moves or deletes release tags.
-- the `release` environment, which the `release` job of `release.yml` (`contents: write`) and the `publish` job of `publish.yml` (`id-token: write`) run in. The environment has a required reviewer and a deployment rule that admits `v*` tags only, so no workflow copy reaches those permissions without a second person approving the run.
-
-Each of the two jobs waits for an approval of its `release` deployment; approve it after checking the run is for the tag just pushed.
+`publish.yml` uploads `rfc9162`, `rfc9162-tiles` and `rfc9162-log` to crates.io with Trusted Publishing, and `release.yml` attaches the static `rfc9162-sidecar` programs to the GitHub release.
+The jobs of both run in the environment `release`.

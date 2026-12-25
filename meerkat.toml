@@ -1,0 +1,10 @@
+[version]
+files = [
+  "README.md",
+  "docs/orgmode/howto/index.org",
+  "docs/orgmode/howto/install.org",
+  "docs/orgmode/howto/rfc9162-log.org",
+  "docs/orgmode/index.org",
+  "docs/orgmode/tutorials/build-a-log.org",
+  "docs/orgmode/tutorials/getting-started.org",
+]
