@@ -39,6 +39,8 @@ pub mod error;
 pub mod index;
 pub mod layout;
 pub mod log;
+#[cfg(test)]
+mod meanwhile;
 pub mod pack;
 pub mod store;
 pub mod tree;

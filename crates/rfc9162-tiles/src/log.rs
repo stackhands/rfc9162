@@ -1251,6 +1251,12 @@ impl<S: TileStore> Reader<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    use crate::{
+        index::no_keys,
+        meanwhile::{self, Place},
+        PosixStore,
+    };
 
     #[test]
     fn a_tree_state_is_its_two_lines_and_nothing_after_them() {
@@ -1280,5 +1286,40 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    /// Two writers come to a new log. The other one opens it and appends after
+    /// this one found nothing to lock there.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_new_log_that_another_writer_opens_first_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = {
+            let root = dir.path().to_path_buf();
+            move || {
+                let store = PosixStore::open(&root).unwrap();
+                Writer::open_shared(store, no_keys(), Duration::from_secs(60)).unwrap()
+            }
+        };
+        let other = open.clone();
+        meanwhile::at(Place::Create, move || {
+            assert_eq!(other().append(b"other").unwrap(), 0);
+        });
+        let mut writer = open();
+        assert_eq!(meanwhile::left(), 0);
+        assert_eq!(writer.append(b"this").unwrap(), 1);
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_log_whose_directory_is_gone_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PosixStore::open(dir.path()).unwrap();
+        dir.close().unwrap();
+        let refused = Writer::open_shared(store, no_keys(), Duration::from_secs(60));
+        assert!(matches!(
+            refused.err(),
+            Some(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
     }
 }
