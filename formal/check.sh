@@ -47,6 +47,8 @@ lean_broken SplitPoint-broken-wide.lean
 lean_broken SplitPoint-broken-below.lean
 lean_broken SplitPoint-broken-three.lean
 lean_broken SplitPoint-broken-high.lean
+lean_ok HistoryLast.lean
+lean_broken HistoryLast-broken.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
@@ -103,3 +105,6 @@ tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
 tlc_ok SplitPoint.cfg SplitPoint SplitPoint.tla
 tlc_broken SplitPoint-overflow.cfg NoOverflow SplitPoint-overflow SplitPoint.tla
 tlc_broken SplitPoint-short.cfg SplitIsBelow SplitPoint-short SplitPoint.tla
+tlc_ok HistoryLast.cfg HistoryLast HistoryLast.tla
+tlc_broken HistoryLast-broken.cfg WritesNothing HistoryLast-broken HistoryLast.tla
+tlc_broken HistoryLast-broken-oldest.cfg SelectionIsNewest HistoryLast-broken-oldest HistoryLast.tla

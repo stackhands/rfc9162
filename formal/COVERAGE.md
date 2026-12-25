@@ -147,3 +147,19 @@ A 64-bit word has the same shape at bit 63.
 `formal/SplitPoint-short.cfg` stops at 1, and `SplitIsBelow` fails.
 `formal/SplitPoint-overflow.cfg` doubles, and `NoOverflow` fails.
 Each broken configuration must report the named invariant as violated.
+
+## Newest history entries
+
+`formal/HistoryLast.lean` and `formal/HistoryLast.tla` cover `last_entries` in `crates/rfc9162-log/src/sidecar.rs`.
+`last_entries` keeps the newest N entries of one path, oldest of those first.
+`selection_holds_at_most_n_and_omits_only_older` says the selection holds at most N entries and that every omitted entry is older than every selected entry.
+`formal/HistoryLast-broken.lean` keeps the oldest entries instead, and `selection_holds_at_most_n_and_omits_only_older` fails.
+Lean 4 must reject that broken file with the output "is false".
+`WritesNothing` says the selection leaves the stored entries unchanged.
+`formal/HistoryLast.cfg` selects without writing, and `WritesNothing` holds.
+`formal/HistoryLast-broken.cfg` appends an entry during the selection, and `WritesNothing` fails.
+`selection_holds_at_most_n_any` says the selection holds at most N entries for any list.
+`selection_is_suffix_any` says the selection is the suffix of any list whose length is the minimum of N and the list length.
+`SelectionIsNewest` says a finished selection is the newest entries.
+`formal/HistoryLast-broken-oldest.cfg` keeps the oldest entries, and `SelectionIsNewest` fails.
+The history bound is one path and five entries in Lean 4, and four entries in the Temporal Logic of Actions model.

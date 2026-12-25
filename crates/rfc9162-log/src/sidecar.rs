@@ -101,6 +101,19 @@ pub fn sidecar_keys() -> Keys {
     })
 }
 
+/// The newest `n` entries of one path, oldest of those first.
+///
+/// `oldest_first` lists that path from oldest to newest.
+/// The slice holds at most `n` entries.
+/// Every entry it leaves out is older than every entry it keeps.
+#[must_use]
+pub fn last_entries<T>(oldest_first: &[T], n: u64) -> &[T] {
+    let len = oldest_first.len();
+    // A count that does not fit in `usize` is past the end of any slice.
+    let keep = usize::try_from(n).unwrap_or(usize::MAX).min(len);
+    &oldest_first[len - keep..]
+}
+
 fn check_path(path: &str) -> Result<(), Error> {
     if path.is_empty()
         || path.starts_with('/')
@@ -663,4 +676,51 @@ fn walk_paths(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod last_entries_tests {
+    use super::last_entries;
+
+    fn is_newest_suffix<T: PartialEq + std::fmt::Debug>(entries: &[T], n: u64) {
+        let selected = last_entries(entries, n);
+        assert!(u64::try_from(selected.len()).unwrap() <= n);
+        assert!(selected.len() <= entries.len());
+        let start = entries.len() - selected.len();
+        assert_eq!(selected, &entries[start..]);
+        assert_eq!(selected.as_ptr(), entries[start..].as_ptr());
+        if n == 0 || entries.is_empty() {
+            assert!(selected.is_empty());
+        } else if u64::try_from(entries.len()).unwrap() <= n {
+            assert_eq!(selected.len(), entries.len());
+        } else {
+            assert_eq!(selected.len(), usize::try_from(n).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_newest_n_stay_oldest_first() {
+        let entries = [10, 20, 30, 40, 50];
+        assert!(last_entries(&entries, 0).is_empty());
+        assert_eq!(last_entries(&entries, 1), &[50]);
+        assert_eq!(last_entries(&entries, 2), &[40, 50]);
+        assert_eq!(last_entries(entries.as_slice(), 5), entries.as_slice());
+        assert_eq!(last_entries(entries.as_slice(), 9), entries.as_slice());
+        assert!(last_entries::<u64>(&[], 4).is_empty());
+        for n in [0, 1, 2, 5, 9, u64::MAX] {
+            is_newest_suffix(&entries, n);
+            let selected = last_entries(&entries, n);
+            let omitted = &entries[..entries.len() - selected.len()];
+            for old in omitted {
+                for kept in selected {
+                    assert!(old < kept);
+                }
+            }
+        }
+        is_newest_suffix::<u64>(&[], 0);
+        is_newest_suffix::<u64>(&[], 4);
+        let disordered = [50u64, 10, 40];
+        assert_eq!(last_entries(&disordered, 2), &[10, 40]);
+        is_newest_suffix(&disordered, 2);
+    }
 }

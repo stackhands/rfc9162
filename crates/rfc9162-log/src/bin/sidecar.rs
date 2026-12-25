@@ -6,7 +6,7 @@
 //! rfc9162-sidecar init    --dir DIR
 //! rfc9162-sidecar sync    --dir DIR [--skip NAME]... [--meta K=V]...
 //! rfc9162-sidecar snapshot --dir DIR --key KEY.pem --origin ORIGIN
-//! rfc9162-sidecar history --dir DIR PATH
+//! rfc9162-sidecar history --dir DIR PATH [--last N]
 //! rfc9162-sidecar tree    --dir DIR [SIZE]
 //! rfc9162-sidecar diff    --dir DIR FROM TO
 //! rfc9162-sidecar blob    --dir DIR HEX [--out FILE]
@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::SigningKey;
 use rfc9162_log::{
-    sidecar::sidecar_keys,
+    sidecar::{last_entries, sidecar_keys},
     store::{tiles_keys, Index, MANIFEST_MAGIC},
     Change, Op, Sidecar,
 };
@@ -58,6 +58,7 @@ enum Command {
     },
     History {
         path: String,
+        last: Option<u64>,
     },
     Tree {
         size: Option<u64>,
@@ -116,10 +117,12 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     let (mut skip, mut trusted, mut meta, mut rest) =
         (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
     let mut since = None;
+    let mut last = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
             "--dir" => dir = Some(PathBuf::from(value("--dir")?)),
+            "--last" if name == "history" => last = Some(value("--last")?),
             "--key" => key = Some(PathBuf::from(value("--key")?)),
             "--origin" => origin = Some(value("--origin")?),
             "--note" => note = Some(PathBuf::from(value("--note")?)),
@@ -175,6 +178,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             }
             Command::History {
                 path: rest.first().cloned().ok_or("history needs a PATH")?,
+                last: last.map(|text| number("--last", &text)).transpose()?,
             }
         }
         "tree" => {
@@ -301,6 +305,15 @@ fn decode_change(bytes: &[u8]) -> Option<Change> {
     serde_json::from_slice(bytes).ok()
 }
 
+fn history_change(index_view: &Index<&PackStore>, index: u64) -> Result<Change, String> {
+    let bytes = index_view
+        .reader()
+        .get(index)
+        .map_err(|e| format!("history: read {index}: {e}"))?
+        .ok_or_else(|| format!("history: entry {index} missing"))?;
+    decode_change(&bytes).ok_or_else(|| format!("history: entry {index} is not a change"))
+}
+
 const MAX_WALK: u64 = 1_000_000;
 
 /// Consistency hashes for `include`, one lower-case hex line each.
@@ -408,7 +421,7 @@ fn run(args: &Args) -> Result<(), String> {
         } => {
             return verify_proof(proof, trusted, blob_file.as_deref(), &mut out);
         }
-        Command::History { path } => {
+        Command::History { path, last } => {
             let store = open_read(dir)?;
             let Some(state) =
                 TreeState::read(&store).map_err(|e| format!("history: tree state: {e}"))?
@@ -421,17 +434,25 @@ fn run(args: &Args) -> Result<(), String> {
             let located = index_view
                 .find(&key)
                 .map_err(|e| format!("history: find: {e}"))?;
-            for item in located {
-                let index = item.entry.index;
-                let bytes = index_view
-                    .reader()
-                    .get(index)
-                    .map_err(|e| format!("history: read {index}: {e}"))?
-                    .ok_or_else(|| format!("history: entry {index} missing"))?;
-                let change = decode_change(&bytes)
-                    .ok_or_else(|| format!("history: entry {index} is not a change"))?;
-                writeln!(out, "{}", describe(index, &change))
-                    .map_err(|e| format!("stdout: {e}"))?;
+            if let Some(n) = *last {
+                let mut indexes = Vec::with_capacity(located.len());
+                for item in located {
+                    indexes.push(item.entry.index);
+                }
+                // Log index is the age of a change.
+                indexes.sort_unstable();
+                for index in last_entries(&indexes, n) {
+                    let change = history_change(&index_view, *index)?;
+                    writeln!(out, "{}", describe(*index, &change))
+                        .map_err(|e| format!("stdout: {e}"))?;
+                }
+            } else {
+                for item in located {
+                    let index = item.entry.index;
+                    let change = history_change(&index_view, index)?;
+                    writeln!(out, "{}", describe(index, &change))
+                        .map_err(|e| format!("stdout: {e}"))?;
+                }
             }
             return Ok(());
         }
