@@ -172,7 +172,7 @@ The history bound is one path and five entries in Lean 4, and four entries in th
 `every_path_below_is_selected` says every live path below the directory is selected.
 `under_dir_keeps_tree_order` and `nested_directory_selects_its_paths` name the selected rows.
 `formal/TreeUnder-broken.lean` drops the slash after the directory, and `every_selected_path_lies_below` and `under_dir_keeps_tree_order` fail.
-`formal/TreeUnder-broken-narrow.lean` keeps only a path with a second slash below the directory, and `every_path_below_is_selected` and `nested_directory_selects_its_paths` fail.
+`formal/TreeUnder-broken-narrow.lean` keeps only a path with a second slash below the directory, and `every_path_below_is_selected`, `under_dir_keeps_tree_order` and `nested_directory_selects_its_paths` fail.
 `formal/TreeUnder-broken-order.lean` reverses the selected rows, and `under_dir_keeps_tree_order` fails.
 Lean 4 must reject each broken file with the output "is false".
 `WritesNothing` says the selection leaves the stored rows unchanged.

@@ -55,7 +55,6 @@ rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE
   =--under= on another command is status 2 as an unknown flag.
   Without =--under=, =tree= prints every live path.
 
-
 ** Subcommands and output
 
 | Command | Output |
