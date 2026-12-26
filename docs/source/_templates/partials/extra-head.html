@@ -1,3 +1,24 @@
+{% if pagename in ("search", "genindex", "py-modindex") %}
+  {% include "components/meta-opengraph.html" %}
+{% endif %}
+<meta name="twitter:image" content="{{ (meta.cover or meta.image)|e }}">
+{% if pagename == "index" %}
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="rfc9162 documentation">
+<meta name="twitter:image:alt" content="rfc9162 documentation">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "rfc9162",
+  "description": "Store an append-only provenance log in a directory or a pack file. The Rust crates and command line tools use RFC 9162 trees and signed checkpoints.",
+  "url": "https://stackhands.github.io/rfc9162/",
+  "image": "https://stackhands.github.io/rfc9162/_static/preview.png",
+  "codeRepository": "https://github.com/stackhands/rfc9162"
+}
+</script>
+{% endif %}
 <!-- antics:begin -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="0df72b71c6594dc191492547b87d3b85" data-errors="true"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href});});</script>
