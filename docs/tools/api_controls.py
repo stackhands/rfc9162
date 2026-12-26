@@ -3,6 +3,7 @@
 import os
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
 
@@ -12,11 +13,37 @@ PARTIALS = Path(__file__).resolve().parents[1] / "source" / "_templates" / "part
 REDIRECT = re.compile(r"""<meta\b[^>]*http-equiv=["']?refresh\b""", re.I)
 
 
+class ApiHead(HTMLParser):
+    """Keep the title and description supplied by the API generator."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_title = False
+        self.title = ""
+        self.description = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+        if tag == "meta":
+            fields = dict(attrs)
+            if fields.get("name") == "description":
+                self.description = fields.get("content", "")
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+
 def publish(api: Path) -> None:
     templates = Environment(
         loader=FileSystemLoader(PARTIALS), autoescape=True, undefined=StrictUndefined
     )
-    head = templates.get_template("extra-head.html").render()
+    header = templates.get_template("extra-head.html")
     footer = templates.get_template("reader-controls.html")
     pages = 0
     for page in sorted(api.rglob("*.html")):
@@ -34,6 +61,15 @@ def publish(api: Path) -> None:
                 raise ValueError(f"missing Sphinx asset {asset}")
             return quote(Path(os.path.relpath(target, folder)).as_posix())
 
+        html = html.replace('<html>', '<html lang="en">', 1)
+        page_head = ApiHead()
+        page_head.feed(html.partition("</head>")[0])
+        page_head.close()
+        head = header.render(
+            api_path=quote(page.relative_to(api.parent).as_posix()),
+            api_title=page_head.title.strip(),
+            api_description=page_head.description,
+        )
         controls = footer.render(pathto=pathto)
         end = "</main>" if "</main>" in html else "</body>"
         html = html.replace("</head>", head + "</head>", 1)

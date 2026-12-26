@@ -162,7 +162,34 @@ def _edit_link(app, pagename, templatename, context, doctree):
     context["page_source_suffix"] = ".org"
 
 
+html_extra_path = ["robots.txt", "llms.txt"]
+
+
+def _manual_preview(app, pagename, templatename, context, doctree):
+    """Give generated reference pages and the manual a shared preview."""
+    from docutils import nodes
+
+    meta = dict(context.get("meta") or {})
+    if not meta.get("cover") and not meta.get("image"):
+        meta["cover"] = html_baseurl + "_static/preview.png"
+    if pagename == "index":
+        meta["description"] = "Store an append-only provenance log in a directory or a pack file. The Rust crates and command line tools use RFC 9162 trees and signed checkpoints."
+    elif not meta.get("description"):
+        title = context.get("title") or pagename.rsplit("/", 1)[-1]
+        meta["description"] = f"{title} in the {project} manual."
+        if doctree is not None:
+            for para in doctree.findall(nodes.paragraph):
+                text = " ".join(para.astext().split())
+                if len(text) >= 45:
+                    if len(text) > 160:
+                        text = text[:157].rsplit(" ", 1)[0] + "..."
+                    meta["description"] = text
+                    break
+    context["meta"] = meta
+
+
 def setup(app):
+    app.connect("html-page-context", _manual_preview, priority=620)
     app.connect("html-page-context", _edit_link)
 
 # Meta descriptions and theme-aware figures (docs/source/_ext/stackhands_a11y.py).
