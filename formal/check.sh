@@ -58,11 +58,17 @@ lean_broken TreeUnder-broken-order.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
+tlc=(java -cp "$jar" tlc2.TLC)
+usage="$("${tlc[@]}" -help 2>&1)"
+tlc+=(-workers 1 -nowarning)
+if [[ "$usage" == *noGenerateSpecTE* ]]; then
+  tlc+=(-noGenerateSpecTE)
+fi
 tlc_ok() {
   local out status spec
   spec="${3:-AppendCheckpoint.tla}"
   set +e
-  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$2" -config "formal/$1" "formal/$spec" 2>&1)"
+  out="$("${tlc[@]}" -metadir ".formal-tlc/$2" -config "formal/$1" "formal/$spec" 2>&1)"
   status=$?
   set -e
   printf '%s\n' "$out"
@@ -79,7 +85,7 @@ tlc_broken() {
   local out status spec
   spec="${4:-AppendCheckpoint.tla}"
   set +e
-  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$3" -config "formal/$1" "formal/$spec" 2>&1)"
+  out="$("${tlc[@]}" -metadir ".formal-tlc/$3" -config "formal/$1" "formal/$spec" 2>&1)"
   status=$?
   set -e
   printf '%s\n' "$out"
