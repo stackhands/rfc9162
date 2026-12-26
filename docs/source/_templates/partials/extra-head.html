@@ -1,3 +1,18 @@
+{% if api_path is defined %}
+<link rel="canonical" href="https://stackhands.github.io/rfc9162/{{ api_path }}">
+{% if not api_description %}
+<meta name="description" content="Store an append-only provenance log in a directory or a pack file. The Rust crates and command line tools use RFC 9162 trees and signed checkpoints.">
+{% endif %}
+<meta property="og:url" content="https://stackhands.github.io/rfc9162/{{ api_path }}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ api_title or 'rfc9162 Rust API' }}">
+<meta property="og:description" content="{{ api_description or 'Store an append-only provenance log in a directory or a pack file. The Rust crates and command line tools use RFC 9162 trees and signed checkpoints.' }}">
+<meta property="og:image" content="https://stackhands.github.io/rfc9162/_static/preview.png">
+<meta property="og:image:alt" content="rfc9162 Rust API">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://stackhands.github.io/rfc9162/_static/preview.png">
+<meta name="twitter:image:alt" content="rfc9162 Rust API">
+{% else %}
 {% if pagename in ("search", "genindex", "py-modindex") %}
   {% include "components/meta-opengraph.html" %}
 {% endif %}
@@ -18,6 +33,7 @@
   "codeRepository": "https://github.com/stackhands/rfc9162"
 }
 </script>
+{% endif %}
 {% endif %}
 <!-- antics:begin -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="0df72b71c6594dc191492547b87d3b85" data-errors="true"></script>
