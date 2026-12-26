@@ -163,3 +163,32 @@ Lean 4 must reject that broken file with the output "is false".
 `SelectionIsNewest` says a finished selection is the newest entries.
 `formal/HistoryLast-broken-oldest.cfg` keeps the oldest entries, and `SelectionIsNewest` fails.
 The history bound is one path and five entries in Lean 4, and four entries in the Temporal Logic of Actions model.
+
+## Paths below a directory
+
+`formal/TreeUnder.lean` and `formal/TreeUnder.tla` cover `is_below` and `under_dir` in `crates/rfc9162-log/src/sidecar.rs`.
+`under_dir` keeps the rows of a tree whose paths lie below a directory.
+`every_selected_path_lies_below` says every selected path starts with the directory followed by `/`.
+`every_path_below_is_selected` says every live path below the directory is selected.
+`under_dir_keeps_tree_order` and `nested_directory_selects_its_paths` name the selected rows.
+`formal/TreeUnder-broken.lean` drops the slash after the directory, and `every_selected_path_lies_below` and `under_dir_keeps_tree_order` fail.
+`formal/TreeUnder-broken-narrow.lean` keeps only a path with a second slash below the directory, and `every_path_below_is_selected`, `under_dir_keeps_tree_order` and `nested_directory_selects_its_paths` fail.
+`formal/TreeUnder-broken-order.lean` reverses the selected rows, and `under_dir_keeps_tree_order` fails.
+Lean 4 must reject each broken file with the output "is false".
+`WritesNothing` says the selection leaves the stored rows unchanged.
+`KeepsOrder` says the selected rows keep the order of the full tree.
+`SelectedBelow` says every selected row lies below the directory.
+`EveryBelowSelected` says a finished selection holds every stored row below the directory.
+`formal/TreeUnder.cfg` selects without writing, and all four hold.
+`formal/TreeUnder-broken.cfg` appends a row when the scan ends, and `WritesNothing` fails.
+`formal/TreeUnder-broken-order.cfg` puts each selected row first, and `KeepsOrder` fails.
+`formal/TreeUnder-broken-slash.cfg` drops the slash after the directory, and `SelectedBelow` fails.
+`formal/TreeUnder-broken-narrow.cfg` drops a row whose only component below the directory is one character, and `EveryBelowSelected` fails.
+The model holds six paths in Lean 4 and five paths in the Temporal Logic of Actions model.
+
+### Overlap with fix/shared-open-race
+
+The branch `fix/shared-open-race` also changes `formal/COVERAGE.md` and `formal/check.sh`.
+That branch adds the section "The file a turn locks" before "New directories" and registers `TurnFile` after `StorePath`.
+This section follows "Newest history entries", and `TreeUnder` is registered after `HistoryLast`.
+The two branches add separate sections and separate checks, so git merges them without a conflict.

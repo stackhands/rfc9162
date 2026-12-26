@@ -984,6 +984,168 @@ fn history_last_prints_the_newest_changes_oldest_first() {
     );
 }
 
+/// `--under DIRPATH` prints the live paths below DIRPATH, in the order of the tree.
+/// The pack is opened read-only. Omitting `--under` prints the whole tree.
+#[test]
+fn tree_under_prints_the_live_paths_below_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("etc");
+    std::fs::create_dir_all(&project).unwrap();
+    let p = project.to_str().unwrap();
+    write(&project, "hosts", b"one\n");
+    write(&project, "ssh/sshd_config", b"Port 22\n");
+    write(&project, "ssh/keys/id", b"key\n");
+    write(&project, "sshd/other", b"x\n");
+    write(&project, "sshx", b"y\n");
+    let synced = ok(&cli(&["sync", "--dir", p]));
+    let first_size = synced
+        .trim_end()
+        .rsplit("size ")
+        .next()
+        .unwrap()
+        .to_string();
+    let first = ok(&cli(&["tree", "--dir", p]));
+    assert_eq!(first.lines().count(), 5, "{first}");
+    std::fs::remove_file(project.join("ssh/keys/id")).unwrap();
+    write(&project, "ssh/sshd_config", b"Port 2222\n");
+    ok(&cli(&["sync", "--dir", p]));
+
+    let full = ok(&cli(&["tree", "--dir", p]));
+    let full_lines: Vec<&str> = full.lines().collect();
+    assert_eq!(full_lines.len(), 4, "{full}");
+    let below: Vec<&str> = full_lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("ssh/"))
+        .collect();
+    assert_eq!(below.len(), 1, "{full}");
+    assert!(below[0].starts_with("ssh/sshd_config\t"), "{full}");
+    assert_eq!(below[0].split('\t').count(), 4, "{full}");
+
+    let under = ok(&cli(&["tree", "--dir", p, "--under", "ssh"]));
+    assert_eq!(under.lines().collect::<Vec<_>>(), below);
+    assert!(!under.contains("sshd/other"), "{under}");
+    assert!(!under.contains("sshx"), "{under}");
+
+    let first_below: Vec<&str> = first
+        .lines()
+        .filter(|line| line.starts_with("ssh/"))
+        .collect();
+    assert_eq!(first_below.len(), 2, "{first}");
+    assert!(first_below[0].starts_with("ssh/keys/id\t"), "{first}");
+    let at_first = ok(&cli(&["tree", "--dir", p, &first_size, "--under", "ssh"]));
+    assert_eq!(at_first.lines().collect::<Vec<_>>(), first_below);
+    let at_first_after = ok(&cli(&["tree", "--under", "ssh", "--dir", p, &first_size]));
+    assert_eq!(at_first_after, at_first);
+    let nested = ok(&cli(&[
+        "tree",
+        "--dir",
+        p,
+        "--under",
+        "ssh/keys",
+        &first_size,
+    ]));
+    assert_eq!(nested.lines().collect::<Vec<_>>(), vec![first_below[0]]);
+
+    assert_eq!(ok(&cli(&["tree", "--dir", p, "--under", "hosts"])), "");
+    assert_eq!(ok(&cli(&["tree", "--dir", p, "--under", "missing"])), "");
+    assert_eq!(ok(&cli(&["tree", "--dir", p, "0", "--under", "ssh"])), "");
+    let later = ok(&cli(&["tree", "--dir", p, "--under", "ssh"]));
+    let earlier_config = first_below
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("ssh/sshd_config\t"))
+        .unwrap();
+    assert_ne!(later.trim_end(), earlier_config, "{later}");
+    assert_eq!(ok(&cli(&["tree", "--dir", p])), full);
+
+    let pack = std::fs::read(project.join(".sidecar/pack")).unwrap();
+    let names = sidecar_names(&project);
+    ok(&cli(&["tree", "--dir", p, "--under", "ssh"]));
+    assert_eq!(std::fs::read(project.join(".sidecar/pack")).unwrap(), pack);
+    assert_eq!(sidecar_names(&project), names);
+
+    let absent = dir.path().join("absent");
+    let missing_dir = cli(&["tree", "--dir", absent.to_str().unwrap(), "--under", "ssh"]);
+    assert_eq!(missing_dir.status.code(), Some(1));
+    assert!(missing_dir.stdout.is_empty());
+    assert!(!absent.exists());
+
+    let fresh = dir.path().join("fresh");
+    let f = fresh.to_str().unwrap();
+    for bad in [
+        "",
+        "/",
+        "/ssh",
+        "ssh/",
+        "ssh//keys",
+        ".",
+        "..",
+        "ssh/./keys",
+        "ssh/../ssh",
+    ] {
+        let refused = cli(&["tree", "--dir", f, "--under", bad]);
+        assert_eq!(refused.status.code(), Some(2), "{bad:?}");
+        assert!(refused.stdout.is_empty(), "{bad:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("is not a sidecar path"),
+            "{bad:?}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        let refused_err = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused_err.contains("open "), "{bad:?}: {refused_err}");
+        assert!(!fresh.exists(), "{bad:?}");
+        let sized = cli(&["tree", "--dir", f, "4", "--under", bad]);
+        assert_eq!(sized.status.code(), Some(2), "{bad:?}");
+        assert!(sized.stdout.is_empty(), "{bad:?}");
+        assert!(!fresh.exists(), "{bad:?}");
+    }
+
+    let bad_size = cli(&["tree", "--dir", f, "nope", "--under", "ssh"]);
+    assert_eq!(bad_size.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_size.stderr).contains("is not a number"),
+        "{}",
+        String::from_utf8_lossy(&bad_size.stderr)
+    );
+    let extra = cli(&["tree", "--dir", f, "--under", "ssh", "1", "2"]);
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&extra.stderr).contains("at most one SIZE"),
+        "{}",
+        String::from_utf8_lossy(&extra.stderr)
+    );
+    assert!(!fresh.exists());
+
+    let bare = cli(&["tree", "--dir", f, "--under"]);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bare.stderr).contains("--under needs a value"),
+        "{}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    assert!(!fresh.exists());
+
+    for other in [
+        vec!["history", "--dir", p, "hosts", "--under", "ssh"],
+        vec!["sync", "--dir", p, "--under", "ssh"],
+        vec!["diff", "--dir", p, "0", "1", "--under", "ssh"],
+        vec!["blob", "--dir", p, "--under", "ssh"],
+        vec!["init", "--dir", f, "--under", "ssh"],
+        vec!["snapshot", "--dir", p, "--under", "ssh"],
+    ] {
+        let unknown = cli(&other);
+        assert_eq!(unknown.status.code(), Some(2), "{other:?}");
+        assert!(
+            String::from_utf8_lossy(&unknown.stderr).contains("unknown flag --under"),
+            "{}",
+            String::from_utf8_lossy(&unknown.stderr)
+        );
+    }
+    assert!(!fresh.exists());
+    assert_eq!(std::fs::read(project.join(".sidecar/pack")).unwrap(), pack);
+}
+
 fn sidecar_names(project: &Path) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(project.join(".sidecar"))
         .unwrap()

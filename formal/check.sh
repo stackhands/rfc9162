@@ -49,6 +49,10 @@ lean_broken SplitPoint-broken-three.lean
 lean_broken SplitPoint-broken-high.lean
 lean_ok HistoryLast.lean
 lean_broken HistoryLast-broken.lean
+lean_ok TreeUnder.lean
+lean_broken TreeUnder-broken.lean
+lean_broken TreeUnder-broken-narrow.lean
+lean_broken TreeUnder-broken-order.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
@@ -108,3 +112,8 @@ tlc_broken SplitPoint-short.cfg SplitIsBelow SplitPoint-short SplitPoint.tla
 tlc_ok HistoryLast.cfg HistoryLast HistoryLast.tla
 tlc_broken HistoryLast-broken.cfg WritesNothing HistoryLast-broken HistoryLast.tla
 tlc_broken HistoryLast-broken-oldest.cfg SelectionIsNewest HistoryLast-broken-oldest HistoryLast.tla
+tlc_ok TreeUnder.cfg TreeUnder TreeUnder.tla
+tlc_broken TreeUnder-broken.cfg WritesNothing TreeUnder-broken TreeUnder.tla
+tlc_broken TreeUnder-broken-order.cfg KeepsOrder TreeUnder-broken-order TreeUnder.tla
+tlc_broken TreeUnder-broken-slash.cfg SelectedBelow TreeUnder-broken-slash TreeUnder.tla
+tlc_broken TreeUnder-broken-narrow.cfg EveryBelowSelected TreeUnder-broken-narrow TreeUnder.tla
