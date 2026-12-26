@@ -44,11 +44,25 @@ class ApiControls(unittest.TestCase):
         for text in ("antics.js", "sembr.js", 'class="sembr-toggle"', 'data-errors="true"'):
             self.assertEqual(html.count(text), 1)
         self.assertIn("/reports/rfc9162#adoption", html)
+        url = "https://stackhands.github.io/rfc9162/api/example/module/index.html"
+        self.assertIn(f'<link rel="canonical" href="{url}">', html)
+        self.assertIn(f'<meta property="og:url" content="{url}">', html)
+        self.assertEqual(html.count('name="description"'), 1)
         self.assertIn("/reports/rfc9162#citation", html)
         self.assertLess(html.index("manual-services"), html.index("</main>"))
         with self.assertRaisesRegex(ValueError, "duplicate reader controls"):
             publish(self.api)
         self.assertEqual(self.page.read_text(encoding="utf-8"), html)
+
+    def test_native_description_and_title(self):
+        self.copy_badges()
+        tags = '<title>A &amp; B</title><meta name="description" content="Read &amp; write">'
+        self.page.write_text(self.original.replace("</head>", tags + "</head>"), encoding="utf-8")
+        publish(self.api)
+        html = self.page.read_text(encoding="utf-8")
+        self.assertEqual(html.count('name="description"'), 1)
+        self.assertIn('property="og:description" content="Read &amp; write"', html)
+        self.assertIn('property="og:title" content="A &amp; B"', html)
 
     def test_missing_badge_fails_without_writing_the_page(self):
         with self.assertRaisesRegex(ValueError, "missing Sphinx asset"):
