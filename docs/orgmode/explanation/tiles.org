@@ -66,6 +66,7 @@ Writers on other machines leave them alone, and so does everyone once that machi
 After a compaction a reader on another machine can get an error for a while, such as =Stale file handle=, =No such file or directory=, or a file that is not yet a pack.
 The reader opens the path again until the bound set by =PackStore::set_read_retry=, which starts at =SHARED_LOCK_WAIT=, and an error that stays is returned with the file-system error as its cause.
 What it read before is still true.
+A pack that is compacted while a reader reads it, on the same machine as well, is read again within that bound.
 
 ** Keys and single-file packs
 

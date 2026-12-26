@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
@@ -683,6 +683,52 @@ fn threads_share_a_log_through_one_handle_and_through_several() {
         let stores = (0..4).map(|_| kind.open(dir.path())).collect();
         assert_from_threads(threads(stores, 25), 4, 25);
     }
+}
+
+/// Writers that come to a new log together, find no file to lock and create it.
+#[test]
+fn the_first_writers_of_a_log_all_get_a_turn() {
+    for _ in 0..50 {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let store = PosixStore::open(dir.path()).unwrap();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    drop(store.turn(WAIT).unwrap());
+                });
+            }
+        });
+    }
+}
+
+/// Readers that stay at one size while a writer removes the partial tiles and
+/// bundles of that size and of those after it.
+#[test]
+fn readers_of_an_earlier_size_read_on_while_a_writer_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Kind::Directory.open(dir.path());
+    let mut writer = Kind::Directory.writer(dir.path());
+    writer.append(&entry("writer", 0)).unwrap();
+    std::thread::scope(|scope| {
+        let readers = [(); 4].map(|()| {
+            scope.spawn(|| {
+                for _ in 0..20 {
+                    let reader = Reader::open(&store, no_keys()).unwrap();
+                    let last = reader.size() - 1;
+                    for _ in 0..100 {
+                        let found = reader.get(last).unwrap();
+                        assert_eq!(found, Some(entry("writer", last)));
+                    }
+                }
+            })
+        });
+        while !readers.iter().all(|reader| reader.is_finished()) {
+            writer.append(&entry("writer", writer.size())).unwrap();
+        }
+    });
 }
 
 #[test]
