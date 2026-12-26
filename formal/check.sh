@@ -39,6 +39,8 @@ lean_broken StorePath-broken-file.lean
 lean_broken StorePath-broken-swap.lean
 lean_broken StorePath-broken-follow.lean
 lean_broken StorePath-broken-turn.lean
+lean_ok TurnFile.lean
+lean_broken TurnFile-broken-create.lean
 lean_ok DirSync.lean
 lean_broken DirSync-broken.lean
 lean_ok SplitPoint.lean
@@ -56,11 +58,24 @@ lean_broken TreeUnder-broken-order.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
+tlc=(java -cp "$jar" tlc2.TLC)
+# TLC can return one after printing its help. Verify the option list
+# before using it. A missing Java runtime or a bad jar is still an error.
+help_status=0
+usage="$("${tlc[@]}" -help 2>&1)" || help_status=$?
+if ((help_status > 1)) || [[ "$usage" != *-workers* || "$usage" != *-nowarning* ]]; then
+  printf '%s\n' "$usage" >&2
+  exit 1
+fi
+tlc+=(-workers 1 -nowarning)
+if [[ "$usage" == *noGenerateSpecTE* ]]; then
+  tlc+=(-noGenerateSpecTE)
+fi
 tlc_ok() {
   local out status spec
   spec="${3:-AppendCheckpoint.tla}"
   set +e
-  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$2" -config "formal/$1" "formal/$spec" 2>&1)"
+  out="$("${tlc[@]}" -metadir ".formal-tlc/$2" -config "formal/$1" "formal/$spec" 2>&1)"
   status=$?
   set -e
   printf '%s\n' "$out"
@@ -77,7 +92,7 @@ tlc_broken() {
   local out status spec
   spec="${4:-AppendCheckpoint.tla}"
   set +e
-  out="$(java -cp "$jar" tlc2.TLC -workers 1 -nowarning -noGenerateSpecTE -metadir ".formal-tlc/$3" -config "formal/$1" "formal/$spec" 2>&1)"
+  out="$("${tlc[@]}" -metadir ".formal-tlc/$3" -config "formal/$1" "formal/$spec" 2>&1)"
   status=$?
   set -e
   printf '%s\n' "$out"
@@ -104,6 +119,9 @@ tlc_ok StorePath-swap.cfg StorePath-swap StorePath.tla
 tlc_broken StorePath-broken-swap.cfg NoOutsideFile StorePath-broken-swap StorePath.tla
 tlc_ok StorePath-turn.cfg StorePath-turn StorePath.tla
 tlc_broken StorePath-broken-turn.cfg OneTurn StorePath-broken-turn StorePath.tla
+tlc_ok TurnFile.cfg TurnFile TurnFile.tla
+tlc_broken TurnFile-broken-create.cfg MissingMeansGone TurnFile-broken-create TurnFile.tla
+tlc_broken TurnFile-broken-gone.cfg TwoLooks TurnFile-broken-gone TurnFile.tla
 tlc_ok DirSync.cfg DirSync DirSync.tla
 tlc_broken DirSync-broken.cfg NewDirectoriesSurvive DirSync-broken DirSync.tla
 tlc_ok SplitPoint.cfg SplitPoint SplitPoint.tla

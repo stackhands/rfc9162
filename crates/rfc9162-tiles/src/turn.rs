@@ -283,12 +283,7 @@ impl FileTurn {
 
     #[cfg(all(unix, not(target_os = "solaris")))]
     fn try_at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Self>> {
-        loop {
-            match Self::try_lock_at(open_turn_at(dir, name)?, dir, name) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                attempt => return attempt,
-            }
-        }
+        look_again(|| Self::try_lock_at(open_turn_at(dir, name)?, dir, name))
     }
 
     /// [`io::ErrorKind::Interrupted`] asks the caller to open `name` again.
@@ -346,12 +341,7 @@ impl FileTurn {
     /// One attempt: `None` while another descriptor holds the turn.
     #[cfg(all(unix, not(target_os = "solaris")))]
     pub(crate) fn try_take(path: &Path) -> io::Result<Option<Self>> {
-        loop {
-            match Self::try_lock(open_turn(path)?, path) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                attempt => return attempt,
-            }
-        }
+        look_again(|| Self::try_lock(open_turn(path)?, path))
     }
 
     /// The turn through `file`, which was opened at `path`: `None` while
@@ -430,6 +420,26 @@ impl From<FileTurn> for StoreTurn {
     }
 }
 
+/// Looks at a turn's file within one attempt. The second finds a file that
+/// another opener created after the first, since no writer removes it. The
+/// others are for somebody who puts another file in its place.
+#[cfg(all(unix, not(target_os = "solaris")))]
+const LOOKS: usize = 4;
+
+/// What `look` gives, looking again at once when it says
+/// [`io::ErrorKind::Interrupted`]. A file that is another one at every look is
+/// left to the next attempt, so that this ends with the wait as well.
+#[cfg(all(unix, not(target_os = "solaris")))]
+fn look_again<T>(mut look: impl FnMut() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
+    for _ in 0..LOOKS {
+        match look() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            seen => return seen,
+        }
+    }
+    Ok(None)
+}
+
 /// The file a turn locks. Any descriptor on a file can lock it, so the file
 /// is opened for writing and gives nobody else leave to read it: who may only
 /// read the log cannot keep its writers out. A link in its place would have
@@ -460,15 +470,32 @@ fn open_turn(path: &Path) -> io::Result<File> {
         })
 }
 
-/// `O_NOFOLLOW` refuses a symbolic link at that name.
+/// [`open_turn`] for the file `name` in `dir`: opened when it is there, and
+/// created when it is not. [`io::ErrorKind::Interrupted`] asks the caller to
+/// look again, because another opener created it between the two calls. The
+/// answer that there is no such file means that `dir` itself is gone.
+///
+/// These are two calls because macOS fails the one that does both: when
+/// another opener creates the file during that call, it answers that there is
+/// no such file (<https://github.com/golang/go/issues/81246>).
 #[cfg(all(unix, not(target_os = "solaris")))]
 fn open_turn_at(dir: &OwnedFd, name: &CStr) -> io::Result<File> {
-    use rustix::fs::{openat, Mode, OFlags, RawMode};
+    #[cfg(test)]
+    use crate::meanwhile::openat;
+    #[cfg(not(test))]
+    use rustix::fs::openat;
+    use rustix::fs::{Mode, OFlags, RawMode};
     use rustix::io::Errno;
 
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    match openat(dir, name, flags, Mode::from(0o622 as RawMode)) {
+    let open = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let create = open | OFlags::CREATE | OFlags::EXCL;
+    let opened = match openat(dir, name, open, Mode::empty()) {
+        Err(Errno::NOENT) => openat(dir, name, create, Mode::from(0o622 as RawMode)),
+        found => found,
+    };
+    match opened {
         Ok(fd) => Ok(File::from(fd)),
+        Err(Errno::EXIST) => Err(io::ErrorKind::Interrupted.into()),
         Err(Errno::LOOP) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is a symbolic link", name.to_string_lossy()),
@@ -552,6 +579,8 @@ fn kernel() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    use crate::meanwhile::{self, Place};
 
     #[test]
     fn a_lock_text_follows_only_under_the_order_that_wrote_it() {
@@ -712,6 +741,95 @@ mod tests {
                 assert!(take().is_ok(), "{name}");
             }
         }
+    }
+
+    /// The turn in `dir`, as a [`crate::PosixStore`] takes it.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    fn take_in(dir: &OwnedFd, wait: Duration) -> io::Result<FileTurn> {
+        FileTurn::take_at(dir, c"turn", c"turn.next", wait)
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    fn held(dir: &Path) -> OwnedFd {
+        File::open(dir).unwrap().into()
+    }
+
+    /// Two openers of a new log: the other one creates the file after this one
+    /// found none.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_file_that_another_opener_creates_first_is_opened() {
+        // The place next in line comes before the turn.
+        for (before, name) in ["turn.next", "turn"].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            for _ in 0..before {
+                meanwhile::at(Place::Create, || {});
+            }
+            meanwhile::at(Place::Create, move || drop(open_turn(&path).unwrap()));
+            let turn = take_in(&held(dir.path()), Duration::ZERO);
+            assert_eq!(turn.err().map(|e| e.to_string()), None, "{name}");
+            assert_eq!(meanwhile::left(), 0, "{name}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_that_another_opener_takes_first_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn");
+        let (took, other) = std::sync::mpsc::channel();
+        meanwhile::at(Place::Create, move || {
+            let turn = FileTurn::take(&path, Duration::ZERO).unwrap();
+            took.send(turn).unwrap();
+        });
+        let late = take_in(&held(dir.path()), Duration::from_millis(20));
+        assert_eq!(
+            late.err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(other.recv().unwrap());
+        assert!(take_in(&held(dir.path()), Duration::ZERO).is_ok());
+    }
+
+    /// Before the first look, and between the look and the creation.
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_in_a_directory_that_is_gone_is_an_error_and_not_waited_for() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("state");
+        let wait = Duration::from_secs(60);
+        for between in [false, true] {
+            std::fs::create_dir(&dir).unwrap();
+            let state = held(&dir);
+            let gone = dir.clone();
+            let remove = move || std::fs::remove_dir(gone).unwrap();
+            if between {
+                meanwhile::at(Place::Create, remove);
+            } else {
+                remove();
+            }
+            let start = Instant::now();
+            let refused = take_in(&state, wait).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
+            assert!(start.elapsed() < wait / 2, "between: {between}");
+            assert_eq!(meanwhile::left(), 0, "between: {between}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_turn_file_that_is_another_one_at_every_look_ends_with_the_wait() {
+        let looks = std::cell::Cell::new(0);
+        let other = || -> io::Result<Option<()>> {
+            looks.set(looks.get() + 1);
+            Err(io::ErrorKind::Interrupted.into())
+        };
+        assert!(look_again(other).unwrap().is_none());
+        assert_eq!(looks.get(), LOOKS);
+        let turn = || look_again(other);
+        let late = wait_for("turn", Duration::from_millis(20), turn, turn);
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     /// Whoever can open the file can lock it, and so keep the writers out.
