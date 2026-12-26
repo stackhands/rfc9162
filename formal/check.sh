@@ -59,7 +59,14 @@ cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
 tlc=(java -cp "$jar" tlc2.TLC)
-usage="$("${tlc[@]}" -help 2>&1)"
+# TLC can return one after printing its help. Verify the option list
+# before using it. A missing Java runtime or a bad jar is still an error.
+help_status=0
+usage="$("${tlc[@]}" -help 2>&1)" || help_status=$?
+if ((help_status > 1)) || [[ "$usage" != *-workers* || "$usage" != *-nowarning* ]]; then
+  printf '%s\n' "$usage" >&2
+  exit 1
+fi
 tlc+=(-workers 1 -nowarning)
 if [[ "$usage" == *noGenerateSpecTE* ]]; then
   tlc+=(-noGenerateSpecTE)
