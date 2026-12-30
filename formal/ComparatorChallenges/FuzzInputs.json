@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.FuzzInputs",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "input_is_cut_to_max_input",
+    "fuzz_limit_is_bounded",
+    "corpus_then_empty_replayed",
+    "pack_input_is_cut",
+    "pack_file_has_a_fixed_name"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.TurnFile",
+  "solution_module": "TurnFile",
+  "theorem_names": [
+    "no_opener_begins_missing",
+    "missing_means_gone"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

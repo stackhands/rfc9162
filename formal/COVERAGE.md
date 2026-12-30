@@ -52,7 +52,7 @@ The model records that repair as `Crash` and then `Reopen`.
 `formal/AppendCheckpoint-broken-cleanup.cfg` reports a cleanup failure as a refused append, and `CleanupKeeps` fails.
 Each broken configuration must report the named invariant as violated.
 
-`pixi run formal` runs `formal/check.sh`, which runs the Lean 4 checks and the Temporal Logic of Actions checks.
+`pixi run formal` runs `formal/check.sh`, which runs the Lean 4, Temporal Logic of Actions and Comparator checks.
 `lean` and `java` come from `PATH`.
 `TLA2TOOLS` names `tla2tools.jar`.
 One `lean --version` in `formal/` finishes before the other Lean 4 checks and must report version 4.34.1.
@@ -208,3 +208,37 @@ The branch `fix/shared-open-race` also changes `formal/COVERAGE.md` and `formal/
 That branch adds the section "The file a turn locks" before "New directories" and registers `TurnFile` after `StorePath`.
 This section follows "Newest history entries", and `TreeUnder` is registered after `HistoryLast`.
 The two branches add separate sections and separate checks, so git merges them without a conflict.
+
+## Fuzz inputs
+
+`formal/FuzzInputs.lean` and `formal/FuzzInputs.tla` cover the fuzz replay in `checks/src/fuzz_harness.rs`.
+The items are `bounded`, `limit_from`, `inputs`, `replay`, `pack_file` and `PACK_NAME`.
+`input_is_cut_to_max_input` says a target reads at most `MAX_INPUT` bytes.
+`fuzz_limit_is_bounded` says the replay limit lies between 1 and `MAX_LIMIT`.
+A setting outside that range gives `DEFAULT_LIMIT`.
+`corpus_then_empty_replayed` says the replay feeds the seeds, then the empty input, then the mutations.
+`pack_input_is_cut` says the pack target reads at most `MAX_PACK` bytes.
+`pack_file_has_a_fixed_name` says the pack file name is one path component.
+`formal/FuzzInputs-broken-input.lean` keeps the whole input, and `input_is_cut_to_max_input` fails.
+`formal/FuzzInputs-broken-limit.lean` keeps any setting, and `fuzz_limit_is_bounded` fails.
+`formal/FuzzInputs-broken-corpus.lean` drops the empty input, and `corpus_then_empty_replayed` fails.
+`formal/FuzzInputs-broken-pack.lean` drops the pack bound, and `pack_input_is_cut` fails.
+`formal/FuzzInputs-broken-name.lean` names a file outside the directory, and `pack_file_has_a_fixed_name` fails.
+Lean 4 must reject each broken file with the output "is false".
+The Temporal Logic of Actions model scales the bounds down.
+`formal/FuzzInputs.cfg` is the accepted configuration.
+It checks `TypeOK`, `InputIsCut`, `LimitIsBounded`, `CorpusThenEmpty`, `PackIsCut` and `PackNameIsFixed`.
+`formal/FuzzInputs-broken-type.cfg` starts in an unknown phase, and `TypeOK` fails.
+`formal/FuzzInputs-broken-input.cfg` feeds an uncut input, and `InputIsCut` fails.
+`formal/FuzzInputs-broken-limit.cfg` keeps any limit, and `LimitIsBounded` fails.
+`formal/FuzzInputs-broken-corpus.cfg` skips the empty input, and `CorpusThenEmpty` fails.
+`formal/FuzzInputs-broken-pack.cfg` writes an uncut pack, and `PackIsCut` fails.
+`formal/FuzzInputs-broken-name.cfg` opens a pack outside the directory, and `PackNameIsFixed` fails.
+
+## Comparator
+
+`formal/ComparatorChallenges/` has one challenge for each of the eight Lean 4 models.
+Each challenge states every theorem of its model with `sorry`.
+`checks/tests/comparator.rs` checks each model against its challenge.
+The fallback drops the module path from generated Lean 4 names before it compares the exported statements.
+`formal/ComparatorChallenges/README.md` says how to run that check.

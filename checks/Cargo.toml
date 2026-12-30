@@ -1,0 +1,20 @@
+[package]
+name = "rfc9162-checks"
+version = "0.0.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+license = "MIT"
+description = "Fuzz harness and Comparator checks for the rfc9162 crates"
+
+[dependencies]
+rfc9162.workspace = true
+rfc9162-tiles.workspace = true
+rfc9162-log = { path = "../crates/rfc9162-log" }
+ed25519-dalek.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

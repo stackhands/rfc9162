@@ -1,0 +1,26 @@
+{
+  "challenge_module": "ComparatorChallenges.Merkle",
+  "solution_module": "Merkle",
+  "theorem_names": [
+    "leaf_is_not_node",
+    "empty_root_is_empty",
+    "one_leaf_root",
+    "five_root_splits_at_four",
+    "inclusion_complete_through_eight",
+    "inclusion_index_past_end",
+    "inclusion_leftover_refused",
+    "inclusion_other_leaf_refused",
+    "consistency_complete_through_eight",
+    "consistency_zero_refused",
+    "consistency_rewrite_refused",
+    "consistency_power_seed",
+    "consistency_same_size_needs_same_root"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

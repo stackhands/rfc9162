@@ -52,7 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`pixi run formal` runs `formal/check.sh`, which runs the Lean 4 checks and the Temporal Logic of Actions checks.
+`pixi run formal` runs `formal/check.sh`, which runs the Lean 4, Temporal Logic of Actions and Comparator checks.
 `lean` and `java` come from `PATH`.
 `TLA2TOOLS` names `tla2tools.jar`.
 Install `elan` so that `lean` is on `PATH`.
@@ -67,6 +67,11 @@ TLA2TOOLS=/path/to/tla2tools.jar pixi run formal
 ```
 
 [`formal/COVERAGE.md`](formal/COVERAGE.md) says what each check covers.
+
+`pixi run fuzz-replay` replays the fuzz seeds in the test suite.
+`pixi run fuzz` runs `checks/src/bin/fuzz_bounded.rs` on the cargo-fuzz targets.
+`fuzz/README.md` lists the targets.
+`pixi run comparator` and `pixi run comparator-fallback` run the Comparator checks alone.
 
 `CONTRIBUTING.md` has the changelog fragments, the version pin and the release steps. The crates were split out of [deedar](https://github.com/leidarljos/deedar). MIT.
 

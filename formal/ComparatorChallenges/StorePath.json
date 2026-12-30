@@ -1,0 +1,19 @@
+{
+  "challenge_module": "ComparatorChallenges.StorePath",
+  "solution_module": "StorePath",
+  "theorem_names": [
+    "symlink_parent_is_not_read",
+    "symlink_name_is_not_read",
+    "regular_file_is_read",
+    "swap_creates_no_outside",
+    "held_descriptor_creates_no_outside",
+    "replaced_state_keeps_one_turn"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.HistoryLast",
+  "solution_module": "HistoryLast",
+  "theorem_names": [
+    "selection_holds_at_most_n_and_omits_only_older",
+    "selection_holds_at_most_n_any",
+    "selection_is_suffix_any"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

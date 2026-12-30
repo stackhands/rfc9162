@@ -28,6 +28,10 @@ docdel = { cmd = "rm -rf docs/build && git clean -fdX docs/source" }
 
 [tasks]
 formal = { cmd = "bash formal/check.sh" }
+fuzz = { cmd = "cargo run --locked --quiet -p rfc9162-checks --bin fuzz_bounded --" }
+fuzz-replay = { cmd = "cargo test --locked -p rfc9162-checks --test fuzz_harness" }
+comparator = { cmd = "cargo test --locked -p rfc9162-checks --test comparator -- --nocapture", env = { RFC9162_FORMAL = "1", RFC9162_COMPARATOR_MODE = "comparator" } }
+comparator-fallback = { cmd = "cargo test --locked -p rfc9162-checks --test comparator -- --nocapture", env = { RFC9162_FORMAL = "1", RFC9162_COMPARATOR_MODE = "fallback" } }
 
 [environments]
 docs = { features = ["docs"], no-default-feature = true }

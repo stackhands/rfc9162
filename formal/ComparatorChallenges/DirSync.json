@@ -1,0 +1,14 @@
+{
+  "challenge_module": "ComparatorChallenges.DirSync",
+  "solution_module": "DirSync",
+  "theorem_names": [
+    "new_directories_survive_a_crash"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

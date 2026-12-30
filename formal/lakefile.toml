@@ -1,0 +1,11 @@
+name = "rfc9162_formal"
+version = "0.1.0"
+defaultTargets = ["Solutions", "ComparatorChallenges"]
+
+[[lean_lib]]
+name = "Solutions"
+roots = ["Merkle", "StorePath", "TurnFile", "DirSync", "SplitPoint", "HistoryLast", "TreeUnder", "FuzzInputs"]
+
+[[lean_lib]]
+name = "ComparatorChallenges"
+globs = ["ComparatorChallenges.+"]

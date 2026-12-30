@@ -1,0 +1,22 @@
+{
+  "challenge_module": "ComparatorChallenges.SplitPoint",
+  "solution_module": "SplitPoint",
+  "theorem_names": [
+    "splitPoint_below",
+    "splitPoint_covers",
+    "splitPoint_pow",
+    "splitPoint_largest",
+    "at_the_high_bit",
+    "above_the_high_bit",
+    "at_the_top_of_the_word",
+    "doubled_high_bit_does_not_fit_in_the_word",
+    "wrapped_loop_is_not_the_wide_split"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

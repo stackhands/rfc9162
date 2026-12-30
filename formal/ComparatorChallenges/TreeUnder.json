@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.TreeUnder",
+  "solution_module": "TreeUnder",
+  "theorem_names": [
+    "every_selected_path_lies_below",
+    "every_path_below_is_selected",
+    "under_dir_keeps_tree_order",
+    "nested_directory_selects_its_paths"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

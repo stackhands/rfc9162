@@ -55,6 +55,12 @@ lean_ok TreeUnder.lean
 lean_broken TreeUnder-broken.lean
 lean_broken TreeUnder-broken-narrow.lean
 lean_broken TreeUnder-broken-order.lean
+lean_ok FuzzInputs.lean
+lean_broken FuzzInputs-broken-input.lean
+lean_broken FuzzInputs-broken-limit.lean
+lean_broken FuzzInputs-broken-corpus.lean
+lean_broken FuzzInputs-broken-pack.lean
+lean_broken FuzzInputs-broken-name.lean
 cd ..
 jar="${TLA2TOOLS:-tla2tools.jar}"
 mkdir -p .formal-tlc
@@ -135,3 +141,11 @@ tlc_broken TreeUnder-broken.cfg WritesNothing TreeUnder-broken TreeUnder.tla
 tlc_broken TreeUnder-broken-order.cfg KeepsOrder TreeUnder-broken-order TreeUnder.tla
 tlc_broken TreeUnder-broken-slash.cfg SelectedBelow TreeUnder-broken-slash TreeUnder.tla
 tlc_broken TreeUnder-broken-narrow.cfg EveryBelowSelected TreeUnder-broken-narrow TreeUnder.tla
+tlc_ok FuzzInputs.cfg FuzzInputs FuzzInputs.tla
+tlc_broken FuzzInputs-broken-type.cfg TypeOK FuzzInputs-broken-type FuzzInputs.tla
+tlc_broken FuzzInputs-broken-input.cfg InputIsCut FuzzInputs-broken-input FuzzInputs.tla
+tlc_broken FuzzInputs-broken-limit.cfg LimitIsBounded FuzzInputs-broken-limit FuzzInputs.tla
+tlc_broken FuzzInputs-broken-corpus.cfg CorpusThenEmpty FuzzInputs-broken-corpus FuzzInputs.tla
+tlc_broken FuzzInputs-broken-pack.cfg PackIsCut FuzzInputs-broken-pack FuzzInputs.tla
+tlc_broken FuzzInputs-broken-name.cfg PackNameIsFixed FuzzInputs-broken-name FuzzInputs.tla
+RFC9162_FORMAL=1 cargo test --locked -p rfc9162-checks --test comparator -- --nocapture

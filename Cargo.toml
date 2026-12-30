@@ -7,6 +7,7 @@ members = [
     "crates/rfc9162-tiles",
     "crates/rfc9162-log",
     "docs/examples",
+    "checks",
 ]
 
 [workspace.package]

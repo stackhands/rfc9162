@@ -33,3 +33,12 @@ rustc-ice-*.txt
 #.idea/
 
 /.formal-tlc/
+
+# Lake output for the Lean 4 checks
+/formal/.lake/
+
+# cargo-fuzz output
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

@@ -265,6 +265,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfc9162-checks"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "rfc9162",
+ "rfc9162-log",
+ "rfc9162-tiles",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "rfc9162-docs-examples"
 version = "0.0.0"
 dependencies = [
