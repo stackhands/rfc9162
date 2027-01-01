@@ -339,6 +339,98 @@ fn verify_and_prove_open_read_only_and_create_nothing() {
 }
 
 #[test]
+fn a_cache_admission_and_a_build_bind_the_same_three_files() {
+    use sha2::{Digest, Sha256};
+
+    fn sha(bytes: &[u8]) -> String {
+        rfc9162::hex(&Sha256::digest(bytes).into())
+    }
+
+    let origin = "example.org/builds";
+    let (dir, project, key, trusted) = snapshotted(11, origin);
+    let source = dir.path().join("source-index.json");
+    let receipt = dir.path().join("receipt.bin");
+    let artifact = project.join("package");
+    let bundle = dir.path().join("statement.json");
+    let files = [
+        (&source, b"input index".as_slice()),
+        (&receipt, b"build record"),
+        (&artifact, b"built bytes"),
+    ];
+    for (file, content) in files {
+        std::fs::write(file, content).unwrap();
+    }
+    let args = [
+        "--dir",
+        project.to_str().unwrap(),
+        "--origin",
+        origin,
+        "--key",
+        key.to_str().unwrap(),
+        "--builder-id",
+        "https://example.org/builder",
+        "--out",
+        bundle.to_str().unwrap(),
+    ];
+    let evidence = [
+        "--source-file",
+        source.to_str().unwrap(),
+        "--build-receipt",
+        receipt.to_str().unwrap(),
+    ];
+    let output = ["--artifact", artifact.to_str().unwrap()];
+    let admit = [
+        "cache-admit",
+        "--cache-kind",
+        "easybuild",
+        "--cache-key",
+        "package",
+    ];
+    let build = ["provenance-slsa", "--path", "package"];
+    let verify = || {
+        let check = [
+            "verify-scitt",
+            "--receipt",
+            bundle.to_str().unwrap(),
+            "--trusted",
+            &trusted,
+        ];
+        cli(&[&check[..], &evidence, &output].concat())
+    };
+    let partial = cli(&[&admit[..], &args, &output, &evidence[..2]].concat());
+    assert_eq!(partial.status.code(), Some(2));
+    assert!(!project.join("admissions").exists());
+
+    let admission = [&admit[..], &args, &output, &evidence].concat();
+    let provenance = [&build[..], &args, &evidence].concat();
+    for command in [&admission, &provenance] {
+        ok(&cli(command));
+        ok(&verify());
+        let outer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&bundle).unwrap()).unwrap();
+        let statement: serde_json::Value =
+            serde_json::from_str(outer["statementJcs"].as_str().unwrap()).unwrap();
+        assert_eq!(statement["subject"][0]["digest"]["sha256"], sha(files[2].1));
+        let predicate = &statement["predicate"];
+        if command == &admission {
+            assert_eq!(predicate["sourceDigest"], sha(files[0].1));
+            assert_eq!(predicate["receiptSha256"], sha(files[1].1));
+        } else {
+            let inputs = &predicate["buildDefinition"]["resolvedDependencies"];
+            let records = &predicate["runDetails"]["byproducts"];
+            assert_eq!(inputs[0]["digest"]["sha256"], sha(files[0].1));
+            assert_eq!(records[0]["digest"]["sha256"], sha(files[1].1));
+        }
+        for (file, content) in files {
+            std::fs::write(file, b"another run").unwrap();
+            assert_eq!(verify().status.code(), Some(1));
+            std::fs::write(file, content).unwrap();
+        }
+        ok(&verify());
+    }
+}
+
+#[test]
 fn a_receipt_travels_with_the_verified_proof_and_the_saved_input() {
     use rfc9162_log::provenance::{cbor_decode, CborValue};
 
@@ -406,7 +498,7 @@ fn a_receipt_travels_with_the_verified_proof_and_the_saved_input() {
     std::fs::write(&receipt, &encoded[..encoded.len() - 1]).unwrap();
     assert_eq!(verify().status.code(), Some(1));
     std::fs::write(&receipt, encoded).unwrap();
-    std::fs::write(input, b"different input").unwrap();
+    std::fs::write(&input, b"different input").unwrap();
     assert_eq!(verify().status.code(), Some(1));
 }
 
