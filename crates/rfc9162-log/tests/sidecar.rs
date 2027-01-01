@@ -9,8 +9,7 @@ use rfc9162::{hex, leaf_hash, verify_inclusion};
 use rfc9162_log::{AuthenticatedLog, Op, Sidecar};
 use rfc9162_tiles::{Checkpoint, Note, PackStore, Signer, TileStore, Verifier};
 
-mod common;
-use common::symlink;
+use crate::common::symlink;
 
 fn meta(actor: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("actor".to_string(), actor.to_string())])
