@@ -1,3 +1,3 @@
-`rfc9162-log` adds `provenance` module helpers and `rfc9162-sidecar` subcommands (`provenance-slsa`, `verify-scitt`, `cache-admit`) emitting RFC 8785 JCS canonicalized in-toto SLSA v1.2 statements, RFC 8949/9052 SCITT COSE_Sign1 receipts carrying RFC 9162 inclusion proofs, and OCI v1.1 Referrers manifests.
-The `verify-scitt` subcommand checks the Ed25519 COSE signature, RFC 9162 inclusion proof against the signed C2SP checkpoint, statement digest binding, and optional artifact digest offline.
-The `cache-admit` subcommand appends content-addressed build-cache admission statements into the transparency log with verifiable SCITT receipts.
+The sidecar writes signed build provenance and cache admission statements
+with OCI descriptors. `verify-scitt` checks the signed statement. Readers
+supply a log proof to authenticate a checkpoint and the corresponding entry.

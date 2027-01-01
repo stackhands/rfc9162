@@ -145,4 +145,60 @@ Full shell transcript covering =init=, =sync=, =snapshot=, =history=, =tree=, =d
 - =prove --path REL_PATH [--index N]= writes a self-contained JSON proof object carrying the checkpoint note, entry bytes, inclusion path, and blob hash so it continues verifying even after later snapshots replace =pack/checkpoint=.
 - =verify-proof --proof FILE --trusted KEYLINE [--blob-file FILE]= verifies that standalone proof object without opening any log directory.
 
+** Check a cache admission after transfer
+
+Use a dedicated log directory that the signer controls. =cache-admit=
+records the regular files under that directory. Keep the signing key,
+the original input, the build receipt and the output bundles outside
+it. Put only files you intend to log inside. Use a unique cache key
+for each build and a fresh output directory for each transfer.
+
+Suppose =source.json= lists the measured inputs and =build.bin= is the
+exact receipt the builder issued. Verify that receipt with its own
+verifier first. Set =trusted= to the log verifier line you obtained
+independently. Here the checkpoint signer also signs the admission.
+The builder identity in the statement is a claim that your policy
+must check.
+
+#+begin_src bash
+log="$work/admission-log"
+mkdir "$log" "$work/export"
+out="$work/export"
+origin=example.org/builds
+files=(--source-file "$work/source.json" --build-receipt "$work/build.bin")
+rfc9162-sidecar cache-admit --dir "$log" --cache-kind easybuild \
+  --cache-key package-42 --builder-id https://example.org/builder \
+  --key "$key" --origin "$origin" --artifact "$work/package.tar" \
+  "${files[@]}" --out "$out/admission.json"
+rfc9162-sidecar prove --dir "$log" --path admissions/package-42.intoto.json \
+  > "$out/proof.json"
+rfc9162-sidecar issue-receipt --proof "$out/proof.json" --trusted "$trusted" \
+  --key "$key" --receipt "$out/inclusion.cbor"
+#+end_src
+
+The reader needs the export directory, the three measured files and
+the pinned verifier. Run both commands from a shell with =work=,
+=out= and =trusted= set to the reader's copies.
+
+#+begin_src bash
+rfc9162-sidecar verify-proof --proof "$out/proof.json" --trusted "$trusted" \
+  --receipt "$out/inclusion.cbor"
+rfc9162-sidecar verify-scitt --receipt "$out/admission.json" \
+  --trusted "$trusted" --proof "$out/proof.json" --artifact "$work/package.tar" \
+  --source-file "$work/source.json" --build-receipt "$work/build.bin"
+#+end_src
+
+The first check binds the logged change to a detached root signature.
+The second binds the same change to the exact admission statement and
+the three files. Substituting the proof for another entry at the same
+checkpoint fails the second check. Use =verify --since= on the log to
+check advancement from a saved checkpoint.
+
+To capture build provenance, record the output at a path in a separate
+build log, sync it and sign the checkpoint. Run =provenance-slsa= with
+that path, the builder URI and the same pair of input options. Save
+the proof for the output path. Here =verify-scitt --proof= expects
+the logged output bytes. A file supplied via =--subject-file= can
+only pass that check when it matches the logged file.
+
 See [[file:../reference/sidecar.org][rfc9162-sidecar reference]] for every subcommand and exit code.

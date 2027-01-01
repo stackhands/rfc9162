@@ -23,7 +23,7 @@ Running =rfc9162-sidecar= with no arguments exits with status 2 and prints usage
 
 #+begin_src text
 rfc9162-sidecar: a command is needed
-usage: rfc9162-sidecar COMMAND --dir DIR [...]; commands: init sync snapshot history tree diff blob include verify prove verify-proof
+usage: rfc9162-sidecar COMMAND --dir DIR [...]; commands: init sync snapshot history tree diff blob include verify prove verify-proof issue-receipt provenance-slsa verify-scitt cache-admit
 #+end_src
 
 ** Platform prerequisites
