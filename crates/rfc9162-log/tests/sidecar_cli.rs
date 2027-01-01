@@ -339,6 +339,74 @@ fn verify_and_prove_open_read_only_and_create_nothing() {
 }
 
 #[test]
+fn a_build_statement_names_the_run_that_made_the_output() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let (dir, project, key, _) = snapshotted(12, "example.org/builds");
+    let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    std::fs::write(file("source.json"), b"input index").unwrap();
+    std::fs::write(file("run.bin"), b"build record").unwrap();
+    let (source, receipt, summary) = (file("source.json"), file("run.bin"), file("run.json"));
+    let build = [
+        "provenance-slsa",
+        "--dir",
+        project.to_str().unwrap(),
+        "--path",
+        "hosts",
+        "--origin",
+        "example.org/builds",
+        "--key",
+        key.to_str().unwrap(),
+        "--builder-id",
+        "https://example.org/builder",
+        "--run-summary",
+        &summary,
+    ];
+    let pair = ["--source-file", &source, "--build-receipt", &receipt];
+    let provenance = |run: &Value| {
+        std::fs::write(&summary, run.to_string()).unwrap();
+        cli(&[&build[..], &pair].concat())
+    };
+    // `bless verify run.bin --json` prints these fields and more.
+    let run = json!({
+        "summary_version": 1,
+        "receipt_sha256": rfc9162::hex(&Sha256::digest(b"build record")),
+        "run_uuid": "28655c71-b782-4a67-9a96-f135397b3692",
+        "label": "build",
+        "started_at": "2027-01-01T10:00:00.5Z",
+        "finished_at": "2027-01-01T10:20:00.25Z",
+        "exit_code": 0,
+        "signal": null,
+    });
+    let bundle: Value = serde_json::from_str(&ok(&provenance(&run))).unwrap();
+    let statement: Value = serde_json::from_str(bundle["statementJcs"].as_str().unwrap()).unwrap();
+    let metadata = &statement["predicate"]["runDetails"]["metadata"];
+    assert_eq!(metadata["invocationId"], run["run_uuid"]);
+    assert_eq!(metadata["startedOn"], run["started_at"]);
+    assert_eq!(metadata["finishedOn"], run["finished_at"]);
+
+    for (field, value, reason) in [
+        ("summary_version", json!(2), "summary_version 2 is not 1"),
+        (
+            "receipt_sha256",
+            json!("00"),
+            "is about another build receipt",
+        ),
+        ("exit_code", json!(3), "the build ended with exit code 3"),
+    ] {
+        let mut other = run.clone();
+        other[field] = value;
+        let refused = provenance(&other);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(refused.stdout.is_empty());
+    }
+    assert_eq!(cli(&build).status.code(), Some(2));
+}
+
+#[test]
 fn a_cache_admission_and_a_build_bind_the_same_three_files() {
     use sha2::{Digest, Sha256};
 

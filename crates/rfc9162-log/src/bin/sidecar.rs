@@ -15,7 +15,7 @@
 //! rfc9162-sidecar prove   --dir DIR --path PATH [--index N]
 //! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE] [--receipt FILE]
 //! rfc9162-sidecar issue-receipt --proof FILE --trusted KEYLINE... --key KEY.pem --receipt FILE [--blob-file FILE]
-//! rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--source-file FILE --build-receipt FILE] [--out FILE]
+//! rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--source-file FILE --build-receipt FILE [--run-summary FILE]] [--out FILE]
 //! rfc9162-sidecar verify-scitt --receipt FILE --trusted KEYLINE... [--payload-file FILE] [--leaf-file FILE] [--root HEX] [--artifact FILE [--source-file FILE --build-receipt FILE] [--proof FILE]]
 //! rfc9162-sidecar cache-admit --dir DIR --cache-kind KIND --cache-key KEY --artifact FILE --builder-id URI --key KEY.pem --origin ORIGIN [--source-file FILE --build-receipt FILE] [--out FILE]
 //! ```
@@ -220,6 +220,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     let mut artifact = None;
     let mut source_file = None;
     let mut build_receipt = None;
+    let mut run_summary = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
@@ -277,6 +278,9 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--build-receipt" if build_receipt.is_none() => {
                 build_receipt = Some(PathBuf::from(value("--build-receipt")?))
             }
+            "--run-summary" if name == "provenance-slsa" && run_summary.is_none() => {
+                run_summary = Some(PathBuf::from(value("--run-summary")?))
+            }
             "--skip" => skip.push(value("--skip")?),
             "--trusted" => trusted.push(value("--trusted")?),
             "--meta" => {
@@ -291,10 +295,11 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         }
     }
     let files = match (source_file, build_receipt) {
-        (None, None) => None,
+        (None, None) if run_summary.is_none() => None,
         (Some(source), Some(receipt)) if matches!(name.as_str(), "cache-admit" | "provenance-slsa" | "verify-scitt") => {
-            Some(BuildFiles { source, receipt })
+            Some(BuildFiles { source, receipt, run: run_summary })
         }
+        (None, None) => return Err(format!("{name}: --run-summary needs --source-file and --build-receipt")),
         _ => return Err(format!("{name}: --source-file and --build-receipt must form a pair on a build, admission or verification")),
     };
     let number = |what: &str, text: &str| {

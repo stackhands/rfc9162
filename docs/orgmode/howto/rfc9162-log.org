@@ -201,4 +201,15 @@ the proof for the output path. Here =verify-scitt --proof= expects
 the logged output bytes. A file supplied via =--subject-file= can
 only pass that check when it matches the logged file.
 
+When the receipt comes from =bless=, its summary adds which run made the
+output, and when:
+
+#+begin_src bash
+bless verify build.bin --json > build.json
+rfc9162-sidecar provenance-slsa --dir builds --path package.tar.gz \
+  --key log.pem --origin example.org/builds --builder-id https://example.org/builder \
+  --source-file source.json --build-receipt build.bin --run-summary build.json \
+  --out package.provenance.json
+#+end_src
+
 See [[file:../reference/sidecar.org][rfc9162-sidecar reference]] for every subcommand and exit code.

@@ -690,83 +690,6 @@ pub struct SlsaResourceDescriptor {
     pub media_type: Option<String>,
 }
 
-/// Resource summary from a `bless` CAPNP-01 `RunReceipt` for provenance emission.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlessReceiptSummary {
-    pub run_uuid: String,
-    pub label: String,
-    pub builder_id: String,
-    pub build_type: String,
-    pub started_on: String,
-    pub finished_on: String,
-    pub duration_ms: u64,
-    pub exit_code: u8,
-    pub max_rss_kib: Option<u64>,
-    pub slurm_job_id: Option<String>,
-    pub slurm_partition: Option<String>,
-    pub receipt_sha256: Option<String>,
-}
-
-/// Build an in-toto statement with a SLSA provenance predicate from
-/// a `bless` summary and output digests. The build level depends on the
-/// builder and its controls. The caller verifies the receipt first.
-pub fn slsa_from_bless_summary(
-    summary: &BlessReceiptSummary,
-    subjects: Vec<Subject>,
-    resolved_dependencies: Vec<SlsaResourceDescriptor>,
-) -> Result<InTotoStatement, ProvenanceError> {
-    let mut external_parameters = BTreeMap::new();
-    external_parameters.insert("label".into(), Value::String(summary.label.clone()));
-    if let Some(part) = &summary.slurm_partition {
-        external_parameters.insert("slurmPartition".into(), Value::String(part.clone()));
-    }
-
-    let mut internal_parameters = BTreeMap::new();
-    internal_parameters.insert("durationMs".into(), Value::from(summary.duration_ms));
-    internal_parameters.insert("exitCode".into(), Value::from(u64::from(summary.exit_code)));
-    if let Some(rss) = summary.max_rss_kib {
-        internal_parameters.insert("maxRssKib".into(), Value::from(rss));
-    }
-    if let Some(job_id) = &summary.slurm_job_id {
-        internal_parameters.insert("slurmJobId".into(), Value::String(job_id.clone()));
-    }
-
-    let mut byproducts = Vec::new();
-    if let Some(hex) = &summary.receipt_sha256 {
-        let mut digest = BTreeMap::new();
-        digest.insert("sha256".into(), hex.clone());
-        byproducts.push(SlsaResourceDescriptor {
-            uri: None,
-            name: Some(format!("{}.capnp.bin", summary.label)),
-            digest,
-            media_type: Some("application/vnd.bless.receipt+capnp".into()),
-        });
-    }
-
-    let predicate = SlsaProvenanceV1 {
-        build_definition: SlsaBuildDefinition {
-            build_type: summary.build_type.clone(),
-            external_parameters,
-            internal_parameters,
-            resolved_dependencies,
-        },
-        run_details: SlsaRunDetails {
-            builder: SlsaBuilder {
-                id: summary.builder_id.clone(),
-                version: BTreeMap::new(),
-            },
-            metadata: SlsaBuildMetadata {
-                invocation_id: summary.run_uuid.clone(),
-                started_on: Some(summary.started_on.clone()),
-                finished_on: Some(summary.finished_on.clone()),
-            },
-            byproducts,
-        },
-    };
-    InTotoStatement::slsa_v1(subjects, predicate)
-}
-
 // ---------------------------------------------------------------------------
 // Signed statement envelope (RFC 9052/9053 plus a sidecar proof map)
 // ---------------------------------------------------------------------------
@@ -1422,27 +1345,33 @@ mod tests {
         let vk = sk.verifying_key();
         let origin = "example.org/build-log";
 
-        let summary = BlessReceiptSummary {
-            run_uuid: "01944000-0000-7000-8000-000000000001".into(),
-            label: "demo-build".into(),
-            builder_id: "https://example.org/slurm-builder/v1".into(),
-            build_type: "https://example.org/slurm-cargo/v1".into(),
-            started_on: "2026-12-31T18:00:00Z".into(),
-            finished_on: "2026-12-31T18:01:00Z".into(),
-            duration_ms: 60_000,
-            exit_code: 0,
-            max_rss_kib: Some(1_048_576),
-            slurm_job_id: Some("88001".into()),
-            slurm_partition: Some("cpu".into()),
-            receipt_sha256: Some("aa".repeat(32)),
+        let builder_id = "https://example.org/slurm-builder/v1";
+        let predicate = SlsaProvenanceV1 {
+            build_definition: SlsaBuildDefinition {
+                build_type: "https://example.org/slurm-cargo/v1".into(),
+                external_parameters: BTreeMap::new(),
+                internal_parameters: BTreeMap::new(),
+                resolved_dependencies: Vec::new(),
+            },
+            run_details: SlsaRunDetails {
+                builder: SlsaBuilder {
+                    id: builder_id.into(),
+                    version: BTreeMap::new(),
+                },
+                metadata: SlsaBuildMetadata {
+                    invocation_id: "01944000-0000-7000-8000-000000000001".into(),
+                    started_on: Some("2026-12-31T18:00:00Z".into()),
+                    finished_on: Some("2026-12-31T18:01:00Z".into()),
+                },
+                byproducts: Vec::new(),
+            },
         };
         let artifact = b"compiled-binary-bytes";
         let artifact_digest: [u8; 32] = Sha256::digest(artifact).into();
         let artifact_hex = rfc9162::hex(&artifact_digest);
-        let stmt = slsa_from_bless_summary(
-            &summary,
+        let stmt = InTotoStatement::slsa_v1(
             vec![Subject::sha256("target/release/demo", &artifact_hex)],
-            Vec::new(),
+            predicate,
         )
         .unwrap();
         let stmt_jcs = stmt.to_jcs().unwrap();
@@ -1456,9 +1385,9 @@ mod tests {
             cache_key: "rustc:demo:v1".into(),
             artifact_sha256: artifact_hex.clone(),
             artifact_size: artifact.len() as u64,
-            builder_id: summary.builder_id.clone(),
+            builder_id: builder_id.into(),
             source_digest: Some("bb".repeat(32)),
-            receipt_sha256: summary.receipt_sha256.clone(),
+            receipt_sha256: Some("aa".repeat(32)),
             admitted_at: "2026-12-31T18:01:01Z".into(),
         };
         let admit_stmt = InTotoStatement::cache_admission(

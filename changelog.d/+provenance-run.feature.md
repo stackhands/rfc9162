@@ -1,0 +1,1 @@
+`provenance-slsa --run-summary FILE` takes the JSON that `bless verify RECEIPT --json` prints. The build statement then names the run that made the output, with its start and its end. A summary of another receipt or of a failed build is refused.

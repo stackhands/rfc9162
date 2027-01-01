@@ -32,7 +32,7 @@ rfc9162-sidecar verify       --dir DIR --trusted KEYLINE... [--path REL_PATH] [-
 rfc9162-sidecar prove        --dir DIR --path PATH [--index N]
 rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE] [--receipt FILE]
 rfc9162-sidecar issue-receipt --proof FILE --trusted KEYLINE... --key KEY.pem --receipt FILE [--blob-file FILE]
-rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--source-file FILE --build-receipt FILE] [--out FILE]
+rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--source-file FILE --build-receipt FILE [--run-summary FILE]] [--out FILE]
 rfc9162-sidecar verify-scitt --receipt FILE --trusted KEYLINE... [--payload-file FILE] [--leaf-file FILE] [--root HEX] [--artifact FILE [--source-file FILE --build-receipt FILE] [--proof FILE]]
 rfc9162-sidecar cache-admit --dir DIR --cache-kind KIND --cache-key KEY --artifact FILE --builder-id URI --key KEY.pem --origin ORIGIN [--source-file FILE --build-receipt FILE] [--out FILE]
 #+end_src
@@ -113,6 +113,10 @@ the claims. For a detached statement, pass its bytes as =--payload-file=.
 - =--source-file= and =--build-receipt= form a pair. They add exact
   SHA-256 checks for the input archive or measured index and the
   receipt. Verifying the receipt's own signature is a separate step.
+- =--run-summary= on =provenance-slsa= takes the JSON that =bless verify
+  RECEIPT --json= prints. The statement then has the run UUID as its
+  invocation and the start and end of the run. A summary of another
+  receipt, or of a build that failed, is status 1.
 - With =--artifact=, add =--proof= to verify a signed checkpoint
   and the specific change. The log key must also verify the statement.
   The leaf records the admission statement for =cache-admit=, or

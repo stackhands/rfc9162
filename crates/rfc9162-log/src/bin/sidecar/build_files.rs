@@ -9,6 +9,7 @@ use rfc9162_log::provenance::{
     CacheAdmissionRecord, InTotoStatement, SlsaProvenanceV1, SlsaResourceDescriptor,
     VerifiedScittReceipt, CACHE_ADMISSION_PREDICATE_V1, INTOTO_STATEMENT_V1, SLSA_PROVENANCE_V1,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{CheckedProof, Op};
@@ -37,19 +38,67 @@ pub(super) fn file_digest(path: &Path) -> Result<(String, u64), String> {
 pub(super) struct BuildFiles {
     pub source: PathBuf,
     pub receipt: PathBuf,
+    /// What `bless verify RECEIPT --json` printed about that receipt.
+    pub run: Option<PathBuf>,
 }
 
 impl BuildFiles {
     pub fn measure(&self) -> Result<BuildDigests, String> {
         let (source, _) = file_digest(&self.source)?;
         let (receipt, _) = file_digest(&self.receipt)?;
-        Ok(BuildDigests { source, receipt })
+        let run = match &self.run {
+            Some(path) => Some(Run::read(path, &receipt)?),
+            None => None,
+        };
+        Ok(BuildDigests {
+            source,
+            receipt,
+            run,
+        })
     }
 }
 
 pub(super) struct BuildDigests {
     pub source: String,
     pub receipt: String,
+    run: Option<Run>,
+}
+
+/// The run that made the output.
+#[derive(Deserialize)]
+struct Run {
+    summary_version: u64,
+    receipt_sha256: String,
+    run_uuid: String,
+    started_at: String,
+    finished_at: String,
+    exit_code: u8,
+}
+
+impl Run {
+    /// Read the summary in `path`. It has to be about the receipt with the
+    /// digest `receipt`, and about a run that succeeded.
+    fn read(path: &Path, receipt: &str) -> Result<Self, String> {
+        let shown = path.display();
+        let text = std::fs::read(path).map_err(|e| format!("read {shown}: {e}"))?;
+        let run: Self = serde_json::from_slice(&text).map_err(|e| format!("read {shown}: {e}"))?;
+        if run.summary_version != 1 {
+            return Err(format!(
+                "{shown}: summary_version {} is not 1",
+                run.summary_version
+            ));
+        }
+        if run.receipt_sha256 != receipt {
+            return Err(format!("{shown} is about another build receipt"));
+        }
+        if run.exit_code != 0 {
+            return Err(format!(
+                "{shown}: the build ended with exit code {}",
+                run.exit_code
+            ));
+        }
+        Ok(run)
+    }
 }
 
 fn descriptor(name: &str, digest: &str) -> SlsaResourceDescriptor {
@@ -71,6 +120,12 @@ impl BuildDigests {
             .run_details
             .byproducts
             .push(descriptor("build-receipt", &self.receipt));
+        if let Some(run) = &self.run {
+            let metadata = &mut predicate.run_details.metadata;
+            metadata.invocation_id.clone_from(&run.run_uuid);
+            metadata.started_on = Some(run.started_at.clone());
+            metadata.finished_on = Some(run.finished_at.clone());
+        }
     }
 }
 
