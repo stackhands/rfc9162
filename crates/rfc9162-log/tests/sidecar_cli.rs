@@ -349,7 +349,9 @@ fn a_receipt_travels_with_the_verified_proof_and_the_saved_input() {
     let input = project.join("source.tar");
     write(&project, "source.tar", b"saved input");
     ok(&cli(&["sync", "--dir", work]));
-    ok(&cli(&["snapshot", "--dir", work, "--key", key, "--origin", origin]));
+    ok(&cli(&[
+        "snapshot", "--dir", work, "--key", key, "--origin", origin,
+    ]));
     let proof = ok(&cli(&["prove", "--dir", work, "--path", "source.tar"]));
     let entry: serde_json::Value = serde_json::from_str(&proof).unwrap();
     let file = dir.path().join("proof.json");
