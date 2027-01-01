@@ -53,6 +53,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ledger;
+pub mod provenance;
 pub mod sidecar;
 pub mod store;
 

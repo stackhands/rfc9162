@@ -365,6 +365,12 @@ impl Verifier {
         &self.name
     }
 
+    /// The Ed25519 verifying key.
+    #[must_use]
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.key
+    }
+
     /// The key id.
     #[must_use]
     pub fn key_id(&self) -> [u8; 4] {
