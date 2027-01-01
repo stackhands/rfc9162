@@ -1430,7 +1430,8 @@ mod tests {
             receipt_sha256: Some("aa".repeat(32)),
         };
         let artifact = b"compiled-binary-bytes";
-        let artifact_hex = rfc9162::hex(&Sha256::digest(artifact).into());
+        let artifact_digest: [u8; 32] = Sha256::digest(artifact).into();
+        let artifact_hex = rfc9162::hex(&artifact_digest);
         let stmt = slsa_from_bless_summary(
             &summary,
             vec![Subject::sha256("target/release/demo", &artifact_hex)],
