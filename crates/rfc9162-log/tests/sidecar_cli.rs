@@ -343,7 +343,7 @@ fn a_cache_admission_and_a_build_bind_the_same_three_files() {
     use sha2::{Digest, Sha256};
 
     fn sha(bytes: &[u8]) -> String {
-        rfc9162::hex(&Sha256::digest(bytes).into())
+        rfc9162::hex(&Sha256::digest(bytes))
     }
 
     let origin = "example.org/builds";
