@@ -1,4 +1,4 @@
-//! Canonicalized provenance envelopes, IETF SCITT COSE Receipts, OCI
+//! Canonical provenance envelopes, detached COSE inclusion receipts, OCI
 //! Distribution v1.1 Referrers descriptors, and build-cache admission records
 //! over [`rfc9162`] inclusion proofs and [`rfc9162_tiles`] checkpoints.
 //!
@@ -10,13 +10,17 @@
 //!   argument widths, bytewise-canonical map key ordering, semantic tags).
 //! - **in-toto `Statement/v1` + SLSA v1.2 (`https://slsa.dev/provenance/v1`):**
 //!   canonical provenance statements mapping build receipts and artifacts.
-//! - **IETF SCITT / RFC 9052 / RFC 9053 (`COSE_Sign1`, tag `18`, EdDSA `-8`):**
-//!   transparent signed statements embedding an RFC 9162 Merkle inclusion
-//!   proof in the unprotected header (`396` = VDP, `395` = VDS `1`).
+//! - **RFC 9942:** [`receipt`] signs the tree root with Ed25519 and
+//!   carries a detached inclusion path.
+//! - **Statement envelopes:** the existing `verify-scitt` format signs
+//!   statement bytes with EdDSA (-8) and carries a four-field proof map.
+//!   Keep that format separate from RFC 9942 root signatures.
 //! - **OCI Distribution v1.1 Referrers:** `application/vnd.oci.image.manifest.v1+json`
-//!   manifests binding provenance and SCITT receipts to an artifact `subject`.
-//! - **Build-cache admission records:** append-only admission proofs guarding
-//!   shared caches (`kache`, `nix`, `spack`, `easybuild`) against poisoning.
+//!   manifests referring to an artifact `subject` from its provenance.
+//! - **Build-cache admissions:** statements recording the artifact and builder.
+//!   Callers check the signer and enforce their own admission policy.
+
+pub mod receipt;
 
 use std::collections::BTreeMap;
 
@@ -39,7 +43,7 @@ pub const OCI_IMAGE_MANIFEST_V1: &str = "application/vnd.oci.image.manifest.v1+j
 pub const OCI_EMPTY_CONFIG_V1: &str = "application/vnd.oci.empty.v1+json";
 /// Media type for in-toto Statement JSON payloads.
 pub const MEDIA_TYPE_INTOTO_JSON: &str = "application/vnd.in-toto+json";
-/// Media type for SCITT COSE Receipts in deterministic CBOR.
+/// Media type used by the original statement envelope format.
 pub const MEDIA_TYPE_SCITT_RECEIPT_CBOR: &str = "application/scitt-receipt+cbor";
 /// Build-cache admission predicate URI.
 pub const CACHE_ADMISSION_PREDICATE_V1: &str = "https://stackhands.dev/cache-admission/v1";
@@ -54,9 +58,9 @@ pub const COSE_HEADER_CONTENT_TYPE: i64 = 3;
 pub const COSE_HEADER_KID: i64 = 4;
 /// COSE header label `CWT claims` (RFC 9597, used by SCITT for `iss`).
 pub const COSE_HEADER_CWT_CLAIMS: i64 = 15;
-/// COSE header label `vds` (Verifiable Data Structure, draft-ietf-cose-merkle-tree-proofs).
+/// COSE header label `vds` (Verifiable Data Structure, RFC 9942).
 pub const COSE_HEADER_VDS: i64 = 395;
-/// COSE header label `vdp` (Verifiable Data Proofs, draft-ietf-cose-merkle-tree-proofs).
+/// COSE header label `vdp` (Verifiable Data Structure Proofs, RFC 9942).
 pub const COSE_HEADER_VDP: i64 = 396;
 /// COSE algorithm identifier for EdDSA (RFC 9053).
 pub const COSE_ALG_EDDSA: i64 = -8;
@@ -704,8 +708,9 @@ pub struct BlessReceiptSummary {
     pub receipt_sha256: Option<String>,
 }
 
-/// Construct a SLSA v1.2 Build L3 `InTotoStatement` from a `bless` receipt
-/// summary and produced artifact subjects.
+/// Build an in-toto statement with a SLSA provenance predicate from
+/// a `bless` summary and output digests. The build level depends on the
+/// builder and its controls. The caller verifies the receipt first.
 pub fn slsa_from_bless_summary(
     summary: &BlessReceiptSummary,
     subjects: Vec<Subject>,
@@ -763,10 +768,10 @@ pub fn slsa_from_bless_summary(
 }
 
 // ---------------------------------------------------------------------------
-// IETF SCITT COSE_Sign1 Receipt (RFC 9052/9053 + RFC 9162 inclusion proof)
+// Signed statement envelope (RFC 9052/9053 plus a sidecar proof map)
 // ---------------------------------------------------------------------------
 
-/// An RFC 9162 Merkle inclusion proof embedded in a SCITT COSE Receipt.
+/// An inclusion path embedded in the sidecar statement envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleInclusionProof {
     pub tree_size: u64,
@@ -775,7 +780,7 @@ pub struct MerkleInclusionProof {
     pub root: [u8; 32],
 }
 
-/// Verified fields extracted from a SCITT `COSE_Sign1` receipt.
+/// Fields extracted from a signed statement. Check the path with an external leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedScittReceipt {
     pub origin: String,
@@ -863,8 +868,8 @@ fn cose_sig_structure(protected_bstr: &[u8], payload: &[u8]) -> Result<Vec<u8>, 
     cbor_encode_deterministic(&sig_struct)
 }
 
-/// Sign and encode an IETF SCITT `COSE_Sign1` receipt (CBOR tag `18`, EdDSA `-8`)
-/// carrying `payload` and an RFC 9162 Merkle inclusion proof (`396` = VDP).
+/// Sign a statement in the sidecar envelope format (tag `18`, EdDSA `-8`).
+/// Use [`receipt::Inclusion::issue`] to sign a tree root under RFC 9942.
 ///
 /// When `embed_payload` is `false`, the COSE payload slot is `null` (detached
 /// receipt) and `payload` is signed via `Sig_structure` so verifiers supply the
@@ -935,7 +940,7 @@ pub fn issue_scitt_receipt(
     cbor_encode_deterministic(&cose_sign1)
 }
 
-/// Verify a SCITT `COSE_Sign1` receipt (CBOR tag `18`):
+/// Verify a signed statement in the sidecar envelope format (CBOR tag `18`).
 /// 1. Validates deterministic CBOR structure and COSE headers (`alg = -8`, `vds = 1`).
 /// 2. Checks the Ed25519 signature over `Sig_structure` using `verifying_key`.
 /// 3. Checks `expected_origin` and `expected_root` if supplied.
@@ -1247,8 +1252,8 @@ impl CacheKind {
     }
 }
 
-/// Append-only build-cache admission record proving a cached artifact was
-/// produced by an authorized builder and logged in an RFC 9162 transparency log.
+/// Artifact and builder claims for a cache admission.
+/// The reader checks authorization and inclusion separately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheAdmissionRecord {
@@ -1258,8 +1263,10 @@ pub struct CacheAdmissionRecord {
     pub artifact_size: u64,
     pub builder_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// SHA-256 of the source archive or measured input index, in lowercase hex.
     pub source_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// SHA-256 of the exact build receipt bytes, in lowercase hex.
     pub receipt_sha256: Option<String>,
     pub admitted_at: String,
 }
@@ -1322,7 +1329,7 @@ impl ProvenanceBundle {
         })
     }
 
-    /// Decode the embedded SCITT receipt CBOR bytes.
+    /// Decode the embedded statement envelope.
     pub fn decode_scitt_cbor(&self) -> Result<Vec<u8>, ProvenanceError> {
         base64::decode(&self.scitt_receipt_cbor_b64)
             .ok_or_else(|| ProvenanceError::Format("invalid base64 in scittReceiptCborB64".into()))

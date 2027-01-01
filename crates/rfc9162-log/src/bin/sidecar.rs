@@ -1,6 +1,6 @@
 //! `rfc9162-sidecar`: the sidecar from a shell. The sidecar of a project at
-//! `DIR` is the pack at `DIR/.sidecar/pack`; every command opens it, takes
-//! the writer lock for the moment it runs, and prints one line per thing.
+//! `DIR` is the pack at `DIR/.sidecar/pack`. Writers take the pack lock.
+//! Commands that check a saved proof or statement work without a pack.
 //!
 //! ```text
 //! rfc9162-sidecar init    --dir DIR
@@ -13,10 +13,11 @@
 //! rfc9162-sidecar include --dir DIR PATH --note FILE --trusted KEYLINE... [--proof FILE] [--meta K=V]...
 //! rfc9162-sidecar verify  --dir DIR --trusted KEYLINE... [--path REL_PATH] [--since NOTE_FILE]
 //! rfc9162-sidecar prove   --dir DIR --path PATH [--index N]
-//! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE]
-//! rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--out FILE]
-//! rfc9162-sidecar verify-scitt --receipt FILE --trusted KEYLINE... [--payload-file FILE] [--leaf-file FILE] [--root HEX]
-//! rfc9162-sidecar cache-admit --dir DIR --cache-kind KIND --cache-key KEY --artifact FILE --builder-id URI --key KEY.pem --origin ORIGIN [--out FILE]
+//! rfc9162-sidecar verify-proof --proof FILE --trusted KEYLINE... [--blob-file FILE] [--receipt FILE]
+//! rfc9162-sidecar issue-receipt --proof FILE --trusted KEYLINE... --key KEY.pem --receipt FILE [--blob-file FILE]
+//! rfc9162-sidecar provenance-slsa --dir DIR --path PATH --key KEY.pem --origin ORIGIN --builder-id URI [--build-type URI] [--subject-file FILE] [--source-file FILE --build-receipt FILE] [--out FILE]
+//! rfc9162-sidecar verify-scitt --receipt FILE --trusted KEYLINE... [--payload-file FILE] [--leaf-file FILE] [--root HEX] [--artifact FILE [--source-file FILE --build-receipt FILE] [--proof FILE]]
+//! rfc9162-sidecar cache-admit --dir DIR --cache-kind KIND --cache-key KEY --artifact FILE --builder-id URI --key KEY.pem --origin ORIGIN [--source-file FILE --build-receipt FILE] [--out FILE]
 //! ```
 //!
 //! Status 0 is done, 2 is a command line this binary does not take, 1 is a
@@ -32,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::SigningKey;
+use rfc9162_log::provenance::receipt::Inclusion;
 use rfc9162_log::{
     provenance::{
         issue_scitt_receipt, verify_scitt_receipt, CacheAdmissionRecord, CacheKind,
@@ -47,6 +49,11 @@ use rfc9162_tiles::{
     checkpoint, log::TreeState, Checkpoint, Note, PackStore, Reader, Signer, TileStore, Verifier,
 };
 
+#[path = "sidecar/build_files.rs"]
+mod build_files;
+
+use build_files::{file_digest, BuildFiles, CheckBuild};
+
 const SIDECAR_DIR: &str = ".sidecar";
 
 struct Args {
@@ -55,6 +62,51 @@ struct Args {
     out: Option<PathBuf>,
     skip: Vec<String>,
     meta: BTreeMap<String, String>,
+}
+
+/// Issuing an inclusion receipt is separate from ordinary proof verification.
+enum Receipt {
+    None,
+    Verify(PathBuf),
+    Issue { key: PathBuf, destination: PathBuf },
+}
+
+impl Receipt {
+    fn check(&self, signed: &[&Verifier], inclusion: &Inclusion<'_>) -> Result<(), String> {
+        let mut signers = signed
+            .iter()
+            .filter(|v| v.name() == inclusion.checkpoint.origin)
+            .map(|v| v.verifying_key());
+        match self {
+            Self::None => Ok(()),
+            Self::Verify(file) => {
+                let bytes = std::fs::read(file)
+                    .map_err(|e| format!("verify-proof: read receipt {}: {e}", file.display()))?;
+                if signers.any(|key| inclusion.verify(&bytes, key).is_ok()) {
+                    Ok(())
+                } else {
+                    Err("verify-proof: no signed checkpoint key verifies this receipt".into())
+                }
+            }
+            Self::Issue { key, destination } => {
+                let pem = std::fs::read_to_string(key)
+                    .map_err(|e| format!("issue-receipt: read signing key: {e}"))?;
+                let signer = SigningKey::from_pkcs8_pem(&pem)
+                    .map_err(|e| format!("issue-receipt: signing key: {e}"))?;
+                if !signers.any(|k| k == &signer.verifying_key()) {
+                    return Err("issue-receipt: key did not sign the trusted checkpoint".into());
+                }
+                let bytes = inclusion
+                    .issue(&signer)
+                    .map_err(|e| format!("issue-receipt: {e}"))?;
+                let mut file = std::fs::File::create_new(destination)
+                    .map_err(|e| format!("issue-receipt: create {}: {e}", destination.display()))?;
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("issue-receipt: write {}: {e}", destination.display()))
+            }
+        }
+    }
 }
 
 /// A command with the arguments it takes, each checked.
@@ -99,6 +151,7 @@ enum Command {
         proof: PathBuf,
         trusted: Vec<Verifier>,
         blob_file: Option<PathBuf>,
+        receipt: Receipt,
     },
     ProvenanceSlsa {
         path: String,
@@ -107,6 +160,7 @@ enum Command {
         builder_id: String,
         build_type: String,
         subject_file: Option<PathBuf>,
+        files: Option<BuildFiles>,
     },
     VerifyScitt {
         receipt: PathBuf,
@@ -114,11 +168,13 @@ enum Command {
         payload_file: Option<PathBuf>,
         leaf_file: Option<PathBuf>,
         root: Option<[u8; 32]>,
+        check: Option<CheckBuild>,
     },
     CacheAdmit {
         cache_kind: CacheKind,
         cache_key: String,
         artifact: PathBuf,
+        files: Option<BuildFiles>,
         builder_id: String,
         key: PathBuf,
         origin: String,
@@ -128,7 +184,7 @@ enum Command {
 fn usage(what: &str) -> ExitCode {
     eprintln!("rfc9162-sidecar: {what}");
     eprintln!(
-        "usage: rfc9162-sidecar COMMAND --dir DIR [...]; commands: init sync snapshot history tree diff blob include verify prove verify-proof provenance-slsa verify-scitt cache-admit"
+        "usage: rfc9162-sidecar COMMAND --dir DIR [...]; commands: init sync snapshot history tree diff blob include verify prove verify-proof issue-receipt provenance-slsa verify-scitt cache-admit"
     );
     ExitCode::from(2)
 }
@@ -162,6 +218,8 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     let mut cache_kind = None;
     let mut cache_key = None;
     let mut artifact = None;
+    let mut source_file = None;
+    let mut build_receipt = None;
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
@@ -174,19 +232,51 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--path" => verify_path = Some(value("--path")?),
             "--index" => index = Some(value("--index")?),
-            "--proof" => proof = Some(PathBuf::from(value("--proof")?)),
-            "--blob-file" => blob_file = Some(PathBuf::from(value("--blob-file")?)),
+            "--proof"
+                if proof.is_none()
+                    && matches!(
+                        name.as_str(),
+                        "include" | "verify-proof" | "issue-receipt" | "verify-scitt"
+                    ) =>
+            {
+                proof = Some(PathBuf::from(value("--proof")?))
+            }
+            "--blob-file"
+                if blob_file.is_none()
+                    && matches!(name.as_str(), "verify-proof" | "issue-receipt") =>
+            {
+                blob_file = Some(PathBuf::from(value("--blob-file")?))
+            }
             "--since" => since = Some(PathBuf::from(value("--since")?)),
             "--builder-id" => builder_id = Some(value("--builder-id")?),
             "--build-type" => build_type = Some(value("--build-type")?),
             "--subject-file" => subject_file = Some(PathBuf::from(value("--subject-file")?)),
-            "--receipt" => receipt = Some(PathBuf::from(value("--receipt")?)),
+            "--receipt"
+                if receipt.is_none()
+                    && matches!(
+                        name.as_str(),
+                        "verify-proof" | "issue-receipt" | "verify-scitt"
+                    ) =>
+            {
+                receipt = Some(PathBuf::from(value("--receipt")?))
+            }
             "--payload-file" => payload_file = Some(PathBuf::from(value("--payload-file")?)),
             "--leaf-file" => leaf_file = Some(PathBuf::from(value("--leaf-file")?)),
             "--root" => root_hex = Some(value("--root")?),
             "--cache-kind" => cache_kind = Some(value("--cache-kind")?),
             "--cache-key" => cache_key = Some(value("--cache-key")?),
-            "--artifact" => artifact = Some(PathBuf::from(value("--artifact")?)),
+            "--artifact"
+                if matches!(name.as_str(), "cache-admit" | "verify-scitt")
+                    && artifact.is_none() =>
+            {
+                artifact = Some(PathBuf::from(value("--artifact")?));
+            }
+            "--source-file" if source_file.is_none() => {
+                source_file = Some(PathBuf::from(value("--source-file")?))
+            }
+            "--build-receipt" if build_receipt.is_none() => {
+                build_receipt = Some(PathBuf::from(value("--build-receipt")?))
+            }
             "--skip" => skip.push(value("--skip")?),
             "--trusted" => trusted.push(value("--trusted")?),
             "--meta" => {
@@ -200,6 +290,13 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             _ => rest.push(arg),
         }
     }
+    let files = match (source_file, build_receipt) {
+        (None, None) => None,
+        (Some(source), Some(receipt)) if matches!(name.as_str(), "cache-admit" | "provenance-slsa" | "verify-scitt") => {
+            Some(BuildFiles { source, receipt })
+        }
+        _ => return Err(format!("{name}: --source-file and --build-receipt must form a pair on a build, admission or verification")),
+    };
     let number = |what: &str, text: &str| {
         text.parse::<u64>()
             .map_err(|_| format!("{what} {text:?} is not a number"))
@@ -320,8 +417,19 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 index: index.as_deref().map(|t| number("INDEX", t)).transpose()?,
             }
         }
-        "verify-proof" => {
-            no_extra("verify-proof", &rest)?;
+        "verify-proof" | "issue-receipt" => {
+            no_extra(&name, &rest)?;
+            let receipt = if name == "issue-receipt" {
+                Receipt::Issue {
+                    key: key.ok_or("--key KEY.pem is needed")?,
+                    destination: receipt.ok_or("--receipt FILE is needed")?,
+                }
+            } else {
+                if key.is_some() {
+                    return Err("verify-proof accepts public keys through --trusted".into());
+                }
+                receipt.map_or(Receipt::None, Receipt::Verify)
+            };
             let proof = proof.ok_or("--proof FILE is needed")?;
             if trusted.is_empty() {
                 return Err("--trusted KEYLINE is needed at least once".to_string());
@@ -334,6 +442,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 proof,
                 trusted,
                 blob_file,
+                receipt,
             }
         }
         "provenance-slsa" => {
@@ -346,6 +455,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 build_type: build_type
                     .unwrap_or_else(|| "https://stackhands.dev/slurm-build/v1".to_string()),
                 subject_file,
+                files,
             }
         }
         "verify-scitt" => {
@@ -365,7 +475,19 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 ),
                 None => None,
             };
+            let check = match artifact {
+                Some(artifact) => Some(CheckBuild {
+                    artifact,
+                    files,
+                    proof,
+                }),
+                None if files.is_none() && proof.is_none() => None,
+                None => {
+                    return Err("verify-scitt needs --artifact FILE to check build files".into())
+                }
+            };
             Command::VerifyScitt {
+                check,
                 receipt,
                 trusted,
                 payload_file,
@@ -381,6 +503,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 cache_kind,
                 cache_key: cache_key.ok_or("--cache-key KEY is needed")?,
                 artifact: artifact.ok_or("--artifact FILE is needed")?,
+                files,
                 builder_id: builder_id.ok_or("--builder-id URI is needed")?,
                 key: key.ok_or("--key KEY.pem is needed")?,
                 origin: origin.ok_or("--origin ORIGIN is needed")?,
@@ -531,8 +654,19 @@ fn run(args: &Args) -> Result<(), String> {
             proof,
             trusted,
             blob_file,
+            receipt,
         } => {
-            return verify_proof(proof, trusted, blob_file.as_deref(), &mut out);
+            let result = verify_proof(proof, trusted, blob_file.as_deref(), receipt)?;
+            return writeln!(
+                out,
+                "verified proof {} index {} size {} root {} by {} trusted key(s)",
+                result.change.path,
+                result.inclusion.leaf_index,
+                result.inclusion.tree_size,
+                rfc9162::hex(&result.inclusion.root),
+                result.signers,
+            )
+            .map_err(|e| format!("stdout: {e}"));
         }
         Command::ProvenanceSlsa {
             path,
@@ -541,6 +675,7 @@ fn run(args: &Args) -> Result<(), String> {
             builder_id,
             build_type,
             subject_file,
+            files,
         } => {
             return provenance_slsa(
                 dir,
@@ -550,6 +685,7 @@ fn run(args: &Args) -> Result<(), String> {
                 builder_id,
                 build_type,
                 subject_file.as_deref(),
+                files.as_ref(),
                 args.out.as_deref(),
                 &mut out,
             );
@@ -560,6 +696,7 @@ fn run(args: &Args) -> Result<(), String> {
             payload_file,
             leaf_file,
             root,
+            check,
         } => {
             return verify_scitt_cmd(
                 receipt,
@@ -567,6 +704,7 @@ fn run(args: &Args) -> Result<(), String> {
                 payload_file.as_deref(),
                 leaf_file.as_deref(),
                 root.as_ref(),
+                check.as_ref(),
                 &mut out,
             );
         }
@@ -755,6 +893,7 @@ fn run(args: &Args) -> Result<(), String> {
             cache_kind,
             cache_key,
             artifact,
+            files,
             builder_id,
             key,
             origin,
@@ -765,6 +904,7 @@ fn run(args: &Args) -> Result<(), String> {
                 *cache_kind,
                 cache_key,
                 artifact,
+                files.as_ref(),
                 builder_id,
                 key,
                 origin,
@@ -891,12 +1031,19 @@ fn prove(dir: &Path, path: &str, index: Option<u64>, out: &mut impl Write) -> Re
     Ok(())
 }
 
+struct CheckedProof {
+    origin: String,
+    change: Change,
+    inclusion: MerkleInclusionProof,
+    signers: usize,
+}
+
 fn verify_proof(
     proof: &Path,
     trusted: &[Verifier],
     blob_file: Option<&Path>,
-    out: &mut impl Write,
-) -> Result<(), String> {
+    receipt: &Receipt,
+) -> Result<CheckedProof, String> {
     let text = std::fs::read_to_string(proof)
         .map_err(|e| format!("verify-proof: read {}: {e}", proof.display()))?;
     let value: serde_json::Value =
@@ -993,10 +1140,7 @@ fn verify_proof(
             .get("blob")
             .and_then(serde_json::Value::as_str)
             .ok_or("verify-proof: --blob-file needs a blob in the proof")?;
-        let bytes = std::fs::read(file)
-            .map_err(|e| format!("verify-proof: read {}: {e}", file.display()))?;
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let hex = rfc9162::hex(&digest);
+        let (hex, _) = file_digest(file).map_err(|e| format!("verify-proof: {e}"))?;
         if hex != blob {
             return Err(format!(
                 "verify-proof: {} sha256 {hex} does not match blob {blob}",
@@ -1004,13 +1148,26 @@ fn verify_proof(
             ));
         }
     }
-    writeln!(
-        out,
-        "verified proof {path} index {index} size {size} root {root_hex} by {} trusted key(s)",
-        signed.len()
-    )
-    .map_err(|e| format!("stdout: {e}"))?;
-    Ok(())
+    receipt.check(
+        &signed,
+        &Inclusion {
+            checkpoint: &checkpoint,
+            entry: entry.as_bytes(),
+            index,
+            path: &path_hashes,
+        },
+    )?;
+    Ok(CheckedProof {
+        change,
+        origin,
+        inclusion: MerkleInclusionProof {
+            tree_size: size,
+            leaf_index: index,
+            path: path_hashes,
+            root: checkpoint.root,
+        },
+        signers: signed.len(),
+    })
 }
 
 /// Checks that `later`, the pack's checkpoint, extends `earlier`, one the
@@ -1199,6 +1356,7 @@ fn provenance_slsa(
     builder_id: &str,
     build_type: &str,
     subject_file: Option<&Path>,
+    files: Option<&BuildFiles>,
     out_path: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<(), String> {
@@ -1241,10 +1399,8 @@ fn provenance_slsa(
         .ok_or_else(|| format!("provenance-slsa: missing inclusion proof for {index}"))?;
 
     let (subject_name, subject_hex, subject_size) = if let Some(file) = subject_file {
-        let bytes = std::fs::read(file)
-            .map_err(|e| format!("provenance-slsa: read {}: {e}", file.display()))?;
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        (path.to_string(), rfc9162::hex(&digest), bytes.len() as u64)
+        let (digest, size) = file_digest(file).map_err(|e| format!("provenance-slsa: {e}"))?;
+        (path.to_string(), digest, size)
     } else if let Some(blob) = &change.blob {
         (path.to_string(), blob.clone(), change.size.unwrap_or(0))
     } else {
@@ -1270,7 +1426,7 @@ fn provenance_slsa(
         serde_json::Value::String(rfc9162::hex(&checkpoint.root)),
     );
 
-    let predicate = SlsaProvenanceV1 {
+    let mut predicate = SlsaProvenanceV1 {
         build_definition: SlsaBuildDefinition {
             build_type: build_type.to_string(),
             external_parameters,
@@ -1290,6 +1446,9 @@ fn provenance_slsa(
             byproducts: Vec::new(),
         },
     };
+    if let Some(files) = files {
+        files.measure()?.attach(&mut predicate);
+    }
     let statement = InTotoStatement::slsa_v1(
         vec![Subject::sha256(&subject_name, &subject_hex)],
         predicate,
@@ -1362,6 +1521,7 @@ fn verify_scitt_cmd(
     payload_file: Option<&Path>,
     leaf_file: Option<&Path>,
     expected_root: Option<&[u8; 32]>,
+    check: Option<&CheckBuild>,
     out: &mut impl Write,
 ) -> Result<(), String> {
     let raw = std::fs::read(receipt_path)
@@ -1400,6 +1560,21 @@ fn verify_scitt_cmd(
             leaf.as_deref(),
         ) {
             Ok(verified) => {
+                if let Some(check) = check {
+                    let signed = verified
+                        .payload
+                        .as_deref()
+                        .or(detached.as_deref())
+                        .ok_or("verify-scitt: missing signed statement")?;
+                    let logged = check
+                        .proof
+                        .as_deref()
+                        .map(|p| verify_proof(p, std::slice::from_ref(v), None, &Receipt::None))
+                        .transpose()?;
+                    check
+                        .verify(signed, &verified, logged.as_ref())
+                        .map_err(|e| format!("verify-scitt: {e}"))?;
+                }
                 writeln!(
                     out,
                     "verified scitt origin={} index={} size={} root={}",
@@ -1424,24 +1599,24 @@ fn cache_admit(
     cache_kind: CacheKind,
     cache_key: &str,
     artifact: &Path,
+    files: Option<&BuildFiles>,
     builder_id: &str,
     key_path: &Path,
     origin: &str,
     out_path: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(artifact)
-        .map_err(|e| format!("cache-admit: read {}: {e}", artifact.display()))?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    let artifact_hex = rfc9162::hex(&digest);
+    let (artifact_hex, artifact_size) =
+        file_digest(artifact).map_err(|e| format!("cache-admit: {e}"))?;
+    let evidence = files.map(BuildFiles::measure).transpose()?;
     let record = CacheAdmissionRecord {
         cache_kind,
         cache_key: cache_key.to_string(),
         artifact_sha256: artifact_hex.clone(),
-        artifact_size: bytes.len() as u64,
+        artifact_size,
         builder_id: builder_id.to_string(),
-        source_digest: None,
-        receipt_sha256: None,
+        source_digest: evidence.as_ref().map(|e| e.source.clone()),
+        receipt_sha256: evidence.map(|e| e.receipt),
         admitted_at: format!(
             "{}",
             std::time::SystemTime::now()
@@ -1457,17 +1632,7 @@ fn cache_admit(
         .to_jcs()
         .map_err(|e| format!("cache-admit: {e}"))?;
 
-    let safe_key: String = cache_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let rel_path = format!("admissions/{safe_key}.intoto.json");
+    let rel_path = build_files::admission_path(cache_key);
     let full_path = dir.join(&rel_path);
     if let Some(parent) = full_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cache-admit: create_dir_all: {e}"))?;
@@ -1525,7 +1690,12 @@ fn cache_admit(
         &inclusion,
     )
     .map_err(|e| format!("cache-admit: {e}"))?;
-    let subject_desc = OciDescriptor::from_bytes("application/octet-stream", &bytes);
+    let subject_desc = OciDescriptor {
+        media_type: "application/octet-stream".into(),
+        digest: format!("sha256:{artifact_hex}"),
+        size: artifact_size,
+        annotations: BTreeMap::new(),
+    };
     let bundle = ProvenanceBundle::build(
         &statement,
         &receipt_cbor,
