@@ -255,14 +255,31 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn signer() -> &'static Signer {
-    static SIGNER: OnceLock<Signer> = OnceLock::new();
-    SIGNER.get_or_init(|| Signer::new(ORIGIN, key(1)).expect("a valid key name"))
+type Check<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// Invalid input may be rejected. Once a target constructs a valid fixture,
+// every required operation must succeed or fail the entire replay.
+fn run_case(name: &str, data: &[u8], check: fn(&[u8]) -> Check) {
+    let input = bounded(data);
+    if let Err(error) = check(input) {
+        panic!("{name} failed for {} input bytes: {error}", input.len());
+    }
 }
 
-fn cosigner() -> &'static Cosigner {
-    static COSIGNER: OnceLock<Cosigner> = OnceLock::new();
-    COSIGNER.get_or_init(|| Cosigner::new(WITNESS, key(2)).expect("a valid key name"))
+fn fixture<T>(cell: &'static OnceLock<Check<T>>, init: fn() -> Check<T>) -> Check<&'static T> {
+    cell.get_or_init(init)
+        .as_ref()
+        .map_err(|error| format!("prepare fixture: {error}").into())
+}
+
+fn signer() -> Check<&'static Signer> {
+    static SIGNER: OnceLock<Check<Signer>> = OnceLock::new();
+    fixture(&SIGNER, || Ok(Signer::new(ORIGIN, key(1))?))
+}
+
+fn cosigner() -> Check<&'static Cosigner> {
+    static COSIGNER: OnceLock<Check<Cosigner>> = OnceLock::new();
+    fixture(&COSIGNER, || Ok(Cosigner::new(WITNESS, key(2))?))
 }
 
 fn leaves_of(count: usize, material: &[u8]) -> Vec<Hash> {
@@ -321,7 +338,10 @@ pub fn head(data: &[u8]) {
 
 /// Inclusion proofs over arbitrary paths and over generated trees.
 pub fn inclusion(data: &[u8]) {
-    let data = bounded(data);
+    run_case("inclusion", data, check_inclusion);
+}
+
+fn check_inclusion(data: &[u8]) -> Check {
     let mut fields = Fields::new(data);
     let first = fields.byte();
     if first % 2 == 1 {
@@ -345,14 +365,15 @@ pub fn inclusion(data: &[u8]) {
                 &hex(&expected)
             ));
         }
-        return;
+        return Ok(());
     }
     let size = 1 + usize::from(fields.byte()) % MAX_LEAVES;
     let index = usize::from(fields.byte()) % size;
     let at = fields.byte();
     let leaves = leaves_of(size, fields.data);
     let top = hex(&root(&leaves));
-    let path = inclusion_proof(&leaves, index).expect("an index inside the tree");
+    let path = inclusion_proof(&leaves, index)
+        .ok_or_else(|| format!("missing proof at index {index} of {size}"))?;
     assert!(verify_inclusion(&leaves[index], index, size, &path, &top));
     assert!(!verify_inclusion(
         &flipped(&leaves[index], at),
@@ -395,11 +416,15 @@ pub fn inclusion(data: &[u8]) {
         let other = (index + 1) % size;
         assert!(!verify_inclusion(&leaves[index], other, size, &path, &top));
     }
+    Ok(())
 }
 
 /// Consistency proofs over arbitrary paths and over generated trees.
 pub fn consistency(data: &[u8]) {
-    let data = bounded(data);
+    run_case("consistency", data, check_consistency);
+}
+
+fn check_consistency(data: &[u8]) -> Check {
     let mut fields = Fields::new(data);
     let first = fields.byte();
     if first % 2 == 1 {
@@ -417,7 +442,7 @@ pub fn consistency(data: &[u8]) {
             longer.push([0u8; 32]);
             assert!(!verify_consistency(old, &old_root, new, &new_root, &longer));
         }
-        return;
+        return Ok(());
     }
     let new = 1 + usize::from(fields.byte()) % MAX_LEAVES;
     let old = 1 + usize::from(fields.byte()) % new;
@@ -426,7 +451,8 @@ pub fn consistency(data: &[u8]) {
     let old_hash = root(&leaves[..old]);
     let new_hash = root(&leaves);
     let (old_root, new_root) = (hex(&old_hash), hex(&new_hash));
-    let path = consistency_proof(&leaves, old).expect("a prefix inside the tree");
+    let path = consistency_proof(&leaves, old)
+        .ok_or_else(|| format!("missing proof for prefix {old} of {new}"))?;
     assert!(verify_consistency(old, &old_root, new, &new_root, &path));
     assert!(!verify_consistency(
         old,
@@ -463,11 +489,15 @@ pub fn consistency(data: &[u8]) {
             &path[..path.len() - 1]
         ));
     }
+    Ok(())
 }
 
 /// Checkpoints, signed notes, verifier keys and cosignatures.
 pub fn checkpoint(data: &[u8]) {
-    let data = bounded(data);
+    run_case("checkpoint", data, check_checkpoint);
+}
+
+fn check_checkpoint(data: &[u8]) -> Check {
     let text = text_of(data);
     if let Some(bytes) = base64::decode(&text) {
         assert_eq!(base64::encode(&bytes), text);
@@ -477,8 +507,8 @@ pub fn checkpoint(data: &[u8]) {
     if let Ok(parsed) = Checkpoint::parse(&text) {
         assert_eq!(parsed.to_text(), text);
     }
-    let trusted = [signer().verifier(), signer().verifier()];
-    let witnesses = [cosigner().verifier(), cosigner().verifier()];
+    let trusted = [signer()?.verifier(), signer()?.verifier()];
+    let witnesses = [cosigner()?.verifier(), cosigner()?.verifier()];
     if let Ok(note) = Note::parse(&text) {
         assert_eq!(note.to_text(), text);
         if let Ok(verified) = verify(&note, &trusted) {
@@ -507,14 +537,14 @@ pub fn checkpoint(data: &[u8]) {
     if !line.is_empty() && !line.chars().any(char::is_control) {
         built.extensions.push(line);
     }
-    let mut note = signer().sign(&built);
-    cosigner().cosign(&mut note, stamp);
-    let reread = Note::parse(&note.to_text()).expect("a signed note parses");
+    let mut note = signer()?.sign(&built);
+    cosigner()?.cosign(&mut note, stamp);
+    let reread = Note::parse(&note.to_text())?;
     assert_eq!(reread, note);
-    let (parsed, verified) = verify_checkpoint(&reread, &trusted).expect("a signed checkpoint");
+    let (parsed, verified) = verify_checkpoint(&reread, &trusted)?;
     assert_eq!(parsed, built);
     assert_eq!(verified.len(), 1);
-    let cosigned = verify_cosignatures(&reread, &witnesses).expect("a cosigned note");
+    let cosigned = verify_cosignatures(&reread, &witnesses)?;
     assert_eq!(cosigned.len(), 1);
     assert_eq!(cosigned[0].timestamp, stamp);
 
@@ -530,12 +560,16 @@ pub fn checkpoint(data: &[u8]) {
     assert!(verify_cosignatures(&changed, &witnesses).is_err());
 
     let other = Checkpoint::new(WITNESS, size, built.root);
-    assert!(signer().sign(&other).signatures.is_empty());
+    assert!(signer()?.sign(&other).signatures.is_empty());
+    Ok(())
 }
 
 /// Tile store paths, the tree state and turn lock text.
 pub fn layout(data: &[u8]) {
-    let data = bounded(data);
+    run_case("layout", data, check_layout);
+}
+
+fn check_layout(data: &[u8]) -> Check {
     let text = text_of(data);
     if let Some(tile) = Tile::parse(&text) {
         assert_eq!(tile.path(), text);
@@ -557,7 +591,7 @@ pub fn layout(data: &[u8]) {
     let size = fields.u64();
     let level = fields.byte() % 64;
     let width = 1 + u16::from(fields.byte());
-    let tile = Tile::new(level, size, width).expect("a width from 1 to 256");
+    let tile = Tile::new(level, size, width)?;
     assert_eq!(Tile::parse(&tile.path()), Some(tile));
     assert_eq!(
         parse_entries_path(&entries_path(size, width)),
@@ -581,11 +615,15 @@ pub fn layout(data: &[u8]) {
     changed[order] ^= 1;
     assert!(!turn.follows(&changed));
     let _ = turn.follows(data);
+    Ok(())
 }
 
 /// Hash tiles, entry bundles, Bloom filters, key sidecars and the manifest.
 pub fn tiles(data: &[u8]) {
-    let data = bounded(data);
+    run_case("tiles", data, check_tiles);
+}
+
+fn check_tiles(data: &[u8]) -> Check {
     if let Ok(hashes) = decode_tile("tile", data) {
         assert!((1..=256).contains(&hashes.len()));
         assert_eq!(encode_tile(&hashes), data);
@@ -606,13 +644,13 @@ pub fn tiles(data: &[u8]) {
     }
 
     let entries: Vec<&[u8]> = data.chunks(8).take(32).collect();
-    let bundle = encode_bundle(&entries).expect("short entries");
-    let decoded = decode_bundle("entries", &bundle).expect("an encoded bundle");
+    let bundle = encode_bundle(&entries)?;
+    let decoded = decode_bundle("entries", &bundle)?;
     assert_eq!(decoded.len(), entries.len());
     let filter = Bloom::build(&entries, BITS_PER_KEY);
     assert!(entries.iter().all(|key| filter.contains(key)));
-    let sidecar = Sidecar::build(&entries, &no_keys()).expect("a short bundle");
-    let bytes = sidecar.to_bytes().expect("a short sidecar");
+    let sidecar = Sidecar::build(&entries, &no_keys())?;
+    let bytes = sidecar.to_bytes()?;
     assert_eq!(
         Sidecar::from_bytes("index", &bytes).ok(),
         Some(sidecar.clone())
@@ -622,47 +660,46 @@ pub fn tiles(data: &[u8]) {
     }
 
     let store = MemoryStore::new();
-    store.put(&index_path(0), &bytes).expect("memory store");
-    store.put(MANIFEST, data).expect("memory store");
+    store.put(&index_path(0), &bytes)?;
+    store.put(MANIFEST, data)?;
     if let Ok(manifest) = Manifest::read(&store) {
         assert_eq!(manifest.version, 1);
         for (i, row) in manifest.bundles.iter().enumerate() {
             assert_eq!(row.index, i as u64);
         }
-        manifest.write(&store).expect("memory store");
+        manifest.write(&store)?;
         assert_eq!(Manifest::read(&store).ok(), Some(manifest));
     }
     let manifest = Manifest {
         version: 1,
         bundles: vec![Manifest::row(0, &sidecar, &bytes)],
     };
-    manifest.write(&store).expect("memory store");
+    manifest.write(&store)?;
     assert_eq!(Manifest::read(&store).ok(), Some(manifest));
+    Ok(())
 }
 
 type Files = Vec<(String, Vec<u8>)>;
 
-fn snapshot(store: &MemoryStore) -> Files {
+fn snapshot(store: &MemoryStore) -> Check<Files> {
     store
-        .list("")
-        .expect("memory store")
+        .list("")?
         .into_iter()
         .map(|path| {
             let bytes = store
-                .get(&path)
-                .expect("memory store")
-                .expect("a listed file");
-            (path, bytes)
+                .get(&path)?
+                .ok_or_else(|| format!("missing listed file {path}"))?;
+            Ok((path, bytes))
         })
         .collect()
 }
 
-fn restore(files: &Files) -> MemoryStore {
+fn restore(files: &Files) -> Check<MemoryStore> {
     let store = MemoryStore::new();
     for (path, bytes) in files {
-        store.put(path, bytes).expect("memory store");
+        store.put(path, bytes)?;
     }
-    store
+    Ok(store)
 }
 
 fn log_entry(i: usize) -> Vec<u8> {
@@ -671,15 +708,13 @@ fn log_entry(i: usize) -> Vec<u8> {
 
 const LOG_SIZE: usize = 300;
 
-fn log_files() -> &'static Files {
-    static FILES: OnceLock<Files> = OnceLock::new();
-    FILES.get_or_init(|| {
+fn log_files() -> Check<&'static Files> {
+    static FILES: OnceLock<Check<Files>> = OnceLock::new();
+    fixture(&FILES, || {
         let store = MemoryStore::new();
-        let mut writer = Writer::open(store.clone(), no_keys()).expect("an empty store");
-        writer
-            .append_batch((0..LOG_SIZE).map(log_entry))
-            .expect("short entries");
-        writer.checkpoint(signer(), ORIGIN).expect("a checkpoint");
+        let mut writer = Writer::open(store.clone(), no_keys())?;
+        writer.append_batch((0..LOG_SIZE).map(log_entry))?;
+        writer.checkpoint(signer()?, ORIGIN)?;
         drop(writer);
         snapshot(&store)
     })
@@ -687,9 +722,12 @@ fn log_files() -> &'static Files {
 
 /// The tile reader and its proofs over a log with one file changed.
 pub fn reader(data: &[u8]) {
-    let data = bounded(data);
-    let files = log_files();
-    let store = restore(files);
+    run_case("reader", data, check_reader);
+}
+
+fn check_reader(data: &[u8]) -> Check {
+    let files = log_files()?;
+    let store = restore(files)?;
     let mut fields = Fields::new(data);
     let mode = fields.byte();
     let pick = usize::from(fields.byte()) % files.len();
@@ -697,12 +735,12 @@ pub fn reader(data: &[u8]) {
     let mask = fields.byte();
     let (path, bytes) = &files[pick];
     if mode % 2 == 0 {
-        store.put(path, fields.data).expect("memory store");
+        store.put(path, fields.data)?;
     } else if !bytes.is_empty() {
         let mut changed = bytes.clone();
         let slot = at % changed.len();
         changed[slot] ^= mask;
-        store.put(path, &changed).expect("memory store");
+        store.put(path, &changed)?;
     }
 
     let leaves: Vec<Hash> = (0..LOG_SIZE).map(|i| leaf_hash(&log_entry(i))).collect();
@@ -729,7 +767,7 @@ pub fn reader(data: &[u8]) {
 
     let fixed = Reader::at(&store, size, top, no_keys());
     let opened = Reader::open(&store, no_keys());
-    let published = Reader::open_checkpoint(&store, ORIGIN, &[signer().verifier()], no_keys());
+    let published = Reader::open_checkpoint(&store, ORIGIN, &[signer()?.verifier()], no_keys());
     for view in [fixed, opened, published].into_iter().flatten() {
         let known = view.size() == size && view.root() == top;
         let probe = if view.size() == 0 {
@@ -756,6 +794,7 @@ pub fn reader(data: &[u8]) {
     if let Ok(Some(state)) = TreeState::read(&store) {
         let _ = Frontier::load(&store, state.size);
     }
+    Ok(())
 }
 
 fn pack_record(out: &mut Vec<u8>, bound: bool, head: [u8; 2], path: &[u8], body: &[u8], raw: u32) {
@@ -811,16 +850,19 @@ pub fn pack_file(data: &[u8]) -> Vec<u8> {
 
 /// Pack files opened inside a temporary directory.
 pub fn pack(data: &[u8]) {
-    let data = bounded(data);
-    let dir = tempfile::tempdir().expect("a temporary directory");
+    run_case("pack", data, check_pack);
+}
+
+fn check_pack(data: &[u8]) -> Check {
+    let dir = tempfile::tempdir().map_err(|e| format!("create pack directory: {e}"))?;
     let path = dir.path().join(PACK_NAME);
-    std::fs::write(&path, pack_file(data)).expect("a pack file");
+    std::fs::write(&path, pack_file(data)).map_err(|e| format!("write {PACK_NAME}: {e}"))?;
     let Ok(mut store) = PackStore::open(&path) else {
-        return;
+        return Ok(());
     };
     store.set_read_retry(Duration::ZERO);
     let Ok(paths) = store.list("") else {
-        return;
+        return Ok(());
     };
     let mut live = Vec::new();
     let mut intact = true;
@@ -839,6 +881,7 @@ pub fn pack(data: &[u8]) {
         }
     }
     drop(store);
+    Ok(())
 }
 
 fn no_log_keys() -> Keys {
@@ -878,15 +921,14 @@ fn reencode(logged: &Logged) -> Vec<u8> {
     out
 }
 
-fn check_located(view: &Index<&MemoryStore>, found: &[Located], top: &str) {
+fn check_located(view: &Index<&MemoryStore>, found: &[Located], top: &str) -> Check {
     for hit in found {
         for proof in std::iter::once(&hit.entry).chain(hit.run.as_ref()) {
             assert_eq!(proof.tree_size, view.size());
             let entry = view
                 .reader()
-                .get(proof.index)
-                .expect("a located entry reads")
-                .expect("a located entry exists");
+                .get(proof.index)?
+                .ok_or_else(|| format!("missing located entry {}", proof.index))?;
             assert!(verify_inclusion(
                 &leaf_hash(&entry),
                 proof.index as usize,
@@ -896,6 +938,7 @@ fn check_located(view: &Index<&MemoryStore>, found: &[Located], top: &str) {
             ));
         }
     }
+    Ok(())
 }
 
 /// A v2 run over entries 0 to 2 with the keys `a`, `ab` and `z`.
@@ -913,34 +956,33 @@ fn sample_run() -> Vec<u8> {
 
 /// Logs a manifest for `run` over three entries and looks keys up through
 /// it. Returns whether the lookups accepted the run.
-fn lookup_run(run: &[u8], keys: (&[u8], &[u8])) -> bool {
+fn lookup_run(run: &[u8], keys: (&[u8], &[u8])) -> Check<bool> {
     let store = MemoryStore::new();
-    let mut writer = Writer::open(store.clone(), no_keys()).expect("an empty store");
-    writer
-        .append_batch((0..3).map(log_entry))
-        .expect("short entries");
+    let mut writer = Writer::open(store.clone(), no_keys())?;
+    writer.append_batch((0..3).map(log_entry))?;
     let data_root = writer.root();
-    writer
-        .append(&manifest_entry(0, 2, keys, run, &data_root))
-        .expect("a short manifest");
+    writer.append(&manifest_entry(0, 2, keys, run, &data_root))?;
     let (size, top) = (writer.size(), writer.root());
     drop(writer);
     let path = format!("runs/{:020}-{:020}", 0, 2);
-    store.put(&path, run).expect("memory store");
-    let view = Index::at(&store, size, top, no_log_keys()).expect("a logged manifest");
+    store.put(&path, run)?;
+    let view = Index::at(&store, size, top, no_log_keys())?;
     assert_eq!(view.live_runs().len(), 1);
     let top_hex = hex(&top);
     let found = view.find(keys.0);
     let ranged = view.range(keys.0..=keys.1);
     for hits in [&found, &ranged].into_iter().flatten() {
-        check_located(&view, hits, &top_hex);
+        check_located(&view, hits, &top_hex)?;
     }
-    found.is_ok() && ranged.is_ok()
+    Ok(found.is_ok() && ranged.is_ok())
 }
 
 /// Logged run manifests and run files, read through the index.
 pub fn runs(data: &[u8]) {
-    let data = bounded(data);
+    run_case("runs", data, check_runs);
+}
+
+fn check_runs(data: &[u8]) -> Check {
     for shared in [false, true] {
         if let Ok(logged) = Logged::decode(data, u64::MAX, shared) {
             assert_eq!(reencode(&logged), data);
@@ -953,37 +995,40 @@ pub fn runs(data: &[u8]) {
         .iter()
         .any(|magic| run.starts_with(magic));
     if known {
-        lookup_run(run, (b"", b""));
+        lookup_run(run, (b"", b""))?;
     } else {
-        assert!(!lookup_run(run, (b"", b"")));
+        assert!(!lookup_run(run, (b"", b""))?);
         let mut changed = sample_run();
         for pair in run.chunks_exact(2).take(8) {
             let slot = usize::from(pair[0]) % changed.len();
             changed[slot] ^= pair[1];
         }
-        lookup_run(&changed, (b"a", b"z"));
+        lookup_run(&changed, (b"a", b"z"))?;
     }
 
     let store = MemoryStore::new();
-    let mut log = Store::open(store.clone(), no_log_keys()).expect("an empty store");
-    log.append_batch((0..1 + data.len() % 8).map(log_entry))
-        .expect("short entries");
-    log.seal().expect("unsealed entries");
+    let mut log = Store::open(store.clone(), no_log_keys())?;
+    log.append_batch((0..1 + data.len() % 8).map(log_entry))?;
+    log.seal()?;
     let entry = log_entry(0);
-    let found = log.find(&identity(&entry)).expect("a sealed lookup");
+    let found = log.find(&identity(&entry))?;
     assert_eq!(found.len(), 1);
     assert!(found[0].run.is_some());
-    let view = log.index().expect("an index");
-    check_located(&view, &found, &hex(&log.root()));
+    let view = log.index()?;
+    check_located(&view, &found, &hex(&log.root()))?;
+    Ok(())
 }
 
 /// Ledger records, sealed lines, signed heads and ledger proofs.
 pub fn ledger(data: &[u8]) {
-    let data = bounded(data);
+    run_case("ledger", data, check_ledger);
+}
+
+fn check_ledger(data: &[u8]) -> Check {
     let text = text_of(data);
     if let Ok(parsed) = ledger::parse_line::<Value>(&text, 0) {
-        let whole: Value = serde_json::from_str(&text).expect("a parsed line is JSON");
-        let again = ledger::seal(&whole, 0).expect("a parsed line seals again");
+        let whole: Value = serde_json::from_str(&text)?;
+        let again = ledger::seal(&whole, 0)?;
         assert_eq!(again.line, parsed.line);
         assert_eq!(again.id, parsed.id);
     }
@@ -999,7 +1044,7 @@ pub fn ledger(data: &[u8]) {
     let record = match serde_json::from_slice::<Value>(data) {
         Ok(value) => {
             if let Ok(canonical) = ledger::canonical(&value) {
-                let reread: Value = serde_json::from_str(&canonical).expect("canonical JSON");
+                let reread: Value = serde_json::from_str(&canonical)?;
                 assert_eq!(ledger::canonical(&reread).ok(), Some(canonical));
             }
             value
@@ -1013,29 +1058,25 @@ pub fn ledger(data: &[u8]) {
         fallback
     };
 
-    let mut book = Ledger::open(MemoryStore::new(), no_log_keys()).expect("an empty store");
+    let mut book = Ledger::open(MemoryStore::new(), no_log_keys())?;
     let count = 1 + data.len() % 4;
     let mut lines = Vec::new();
-    let mut earlier = book.sign(&signing, "t0").expect("a head");
+    let mut earlier = book.sign(&signing, "t0")?;
     for i in 0..count {
-        let line = book.append(&record).expect("a sealable record");
-        let parsed = ledger::parse_line::<Value>(&line.line, i as u64).expect("a sealed line");
+        let line = book.append(&record)?;
+        let parsed = ledger::parse_line::<Value>(&line.line, i as u64)?;
         assert_eq!(parsed.id, line.id);
         lines.push(leaf_hash(line.line.as_bytes()));
         if i == 0 {
-            earlier = book.sign(&signing, "t1").expect("a head");
+            earlier = book.sign(&signing, "t1")?;
         }
     }
-    let later = book.sign(&signing, "t2").expect("a head");
-    book.verify(&later, &trusted).expect("the current head");
+    let later = book.sign(&signing, "t2")?;
+    book.verify(&later, &trusted)?;
     let at = data.len() % count;
-    let proof = book
-        .inclusion(at as u64, &later, &trusted)
-        .expect("an inclusion proof");
+    let proof = book.inclusion(at as u64, &later, &trusted)?;
     assert!(verify_inclusion(&lines[at], at, count, &proof, &later.root));
-    let proof = book
-        .consistency(&earlier, &later, &trusted)
-        .expect("a consistency proof");
+    let proof = book.consistency(&earlier, &later, &trusted)?;
     assert!(verify_consistency(
         earlier.size,
         &earlier.root,
@@ -1050,11 +1091,15 @@ pub fn ledger(data: &[u8]) {
     let wider = SignedHead::sign(count + 1, &later.root, &signing, "t3");
     assert!(book.verify(&wider, &trusted).is_err());
     assert!(book.inclusion(count as u64, &later, &trusted).is_err());
+    Ok(())
 }
 
 /// Sidecar changes, sidecar paths and the selections over them.
 pub fn sidecar(data: &[u8]) {
-    let data = bounded(data);
+    run_case("sidecar", data, check_sidecar);
+}
+
+fn check_sidecar(data: &[u8]) -> Check {
     let text = text_of(data);
     if check_sidecar_path(&text).is_ok() {
         assert!(text
@@ -1085,15 +1130,15 @@ pub fn sidecar(data: &[u8]) {
     assert_eq!(derived.is_empty(), change.is_none());
 
     let store = MemoryStore::new();
-    let mut log = Store::open(store.clone(), sidecar_keys()).expect("an empty store");
+    let mut log = Store::open(store.clone(), sidecar_keys())?;
     let entry = &data[..data.len().min(4096)];
     if log.append(entry).is_err() {
-        return;
+        return Ok(());
     }
     let _ = log.seal();
     drop(log);
     let Ok(mut side) = rfc9162_log::Sidecar::open(store) else {
-        return;
+        return Ok(());
     };
     if let Ok(found) = side.change(0) {
         assert_eq!(found, serde_json::from_slice::<Change>(entry).ok());
@@ -1109,10 +1154,10 @@ pub fn sidecar(data: &[u8]) {
     }
 
     let leaves = leaves_of(4, data);
-    let first = signer().sign(&Checkpoint::new(ORIGIN, 2, root(&leaves[..2])));
-    let second = signer().sign(&Checkpoint::new(ORIGIN, 4, root(&leaves)));
-    let trusted = [signer().verifier()];
-    let proof = consistency_proof(&leaves, 2).expect("a prefix");
+    let first = signer()?.sign(&Checkpoint::new(ORIGIN, 2, root(&leaves[..2])));
+    let second = signer()?.sign(&Checkpoint::new(ORIGIN, 4, root(&leaves)));
+    let trusted = [signer()?.verifier()];
+    let proof = consistency_proof(&leaves, 2).ok_or("missing proof for the two entry prefix")?;
     if side
         .include_checkpoint("fuzz-child", &first, &trusted, &[], BTreeMap::new())
         .is_ok()
@@ -1124,6 +1169,7 @@ pub fn sidecar(data: &[u8]) {
             .include_checkpoint("fuzz-child", &second, &trusted, &proof, BTreeMap::new())
             .is_ok());
     }
+    Ok(())
 }
 
 /// The mutation count `replay` runs.
