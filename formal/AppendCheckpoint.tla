@@ -188,6 +188,25 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* A writer may stop mid-append, and a crashed process needs a reopening
+\* worker. Neither fairness condition forces an idle log to start work.
+WriterStep ==
+  \/ WriteBundles
+  \/ WriteTiles
+  \/ WriteIndex
+  \/ WriteState
+  \/ EarlyBundles
+  \/ EarlyTiles
+  \/ EarlyIndex
+  \/ Cleanup
+  \/ CleanupFails
+
+WriterOnly == Spec /\ WF_vars(WriterStep)
+RecoveryOnly == Spec /\ WF_vars(Reopen)
+ProgressSpec == WriterOnly /\ WF_vars(Reopen)
+
+ReturnsToIdle == (phase # "idle") ~> (phase = "idle" /\ pending = 0)
+
 StateCovered ==
   /\ Prefix(state, bundles)
   /\ Prefix(state, tiles)

@@ -111,7 +111,19 @@ tlc_broken() {
     *) echo "broken Temporal Logic of Actions config $1 did not report Invariant $2 is violated." >&2; return 1 ;;
   esac
 }
+tlc_progress() {
+  local status=0
+  "${tlc[@]}" -metadir ".formal-tlc/$1" -config "formal/$1.cfg" \
+    formal/AppendCheckpoint.tla || status=$?
+  printf '%s exit %s (expected %s)\n' "$1" "$status" "$2"
+  if (( status != $2 )); then
+    return 1
+  fi
+}
 tlc_ok AppendCheckpoint.cfg AppendCheckpoint
+tlc_progress AppendCheckpoint-progress 0
+tlc_progress AppendCheckpoint-stalled-writer 13
+tlc_progress AppendCheckpoint-stalled-reopen 13
 tlc_broken AppendCheckpoint-broken-state.cfg StateCovered AppendCheckpoint-broken-state
 tlc_broken AppendCheckpoint-broken-checkpoint.cfg CheckpointExtends AppendCheckpoint-broken-checkpoint
 tlc_broken AppendCheckpoint-broken-shrink.cfg CheckpointMonotone AppendCheckpoint-broken-shrink

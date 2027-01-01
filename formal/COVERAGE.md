@@ -43,7 +43,15 @@ The model is one writer from `Writer::open`.
 `Writer::hold` repairs the log after a failed append.
 The model records that repair as `Crash` and then `Reopen`.
 
-`formal/AppendCheckpoint.cfg` is the accepted configuration.
+The safety checks in `formal/AppendCheckpoint.cfg` make no fairness assumption.
+
+`formal/AppendCheckpoint-progress.cfg` asks whether each started append returns
+to idle with no pending entry. The model assumes that a continuously enabled
+writer advances and a continuously enabled recovery worker reopens a crashed
+log. It allows a crash at any write step and does not promise that the pending
+entry survives it. The two stalled configurations drop one fairness assumption
+at a time. Each must violate the single temporal property (TLC exit 13).
+
 `formal/AppendCheckpoint-broken-state.cfg` writes the tree state before the bundles, and `StateCovered` fails.
 `formal/AppendCheckpoint-broken-index.cfg` writes an index row on every append, and `StateCovered` fails.
 `formal/AppendCheckpoint-broken-checkpoint.cfg` publishes a checkpoint outside the durable prefix, and `CheckpointExtends` fails.
