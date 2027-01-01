@@ -9,6 +9,15 @@ readme = "README.md"
 description = "An authenticated, indexed, append-only log over rfc9162 and rfc9162-tiles: sorted runs whose manifests are logged, so a checkpoint signs the index"
 keywords = ["merkle", "transparency", "log", "index", "sstable"]
 categories = ["cryptography", "database-implementations"]
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "shared"
+path = "tests/shared.rs"
 
 [dependencies]
 rfc9162.workspace = true

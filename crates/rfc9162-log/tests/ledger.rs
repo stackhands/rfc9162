@@ -12,8 +12,7 @@ use rfc9162_tiles::{MemoryStore, TileStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod common;
-use common::symlink;
+use crate::common::symlink;
 
 const TS: &str = "2026-11-27T00:00:00Z";
 
