@@ -53,12 +53,17 @@ The release workflow writes a GitHub release whose notes are that version's chan
 
 ### What protects a release
 
-Both workflows start with an ancestry check: the tagged commit must be an ancestor of `main`, or nothing is published.
-The check stops a tag pushed on the wrong commit by mistake.
-It does not stop a person with write access who tags a commit carrying its own edited workflow: the workflow that runs is the one in the tagged commit, and that copy can drop the check.
-Repository settings cover that case:
+Both workflows check that `main` contains the tagged commit. Review the
+workflows at that commit before pushing the tag. The check runs from
+the tagged copy and cannot enforce who may create a tag.
 
-- a tag ruleset on `v*` that restricts who creates, moves or deletes release tags.
-- the `release` environment, which the `release` job of `release.yml` (`contents: write`) and the `publish` job of `publish.yml` (`id-token: write`) run in. The environment has a required reviewer and a deployment rule that admits `v*` tags only, so no workflow copy reaches those permissions without a second person approving the run.
+Check the [release rules](https://github.com/stackhands/.github/blob/main/RELEASING.md#what-protects-a-release)
+in the repository settings. Inspect the rules on `v*` for creation,
+updates and deletion separately. Check which roles are exempt.
 
-Each of the two jobs waits for an approval of its `release` deployment; approve it after checking the run is for the tag just pushed.
+The binary build, release and registry publication jobs use the
+`release` environment. Restrict deployments to version tags. A job
+can start as soon as the tag is pushed unless an environment rule
+requires approval. For independent approval, select a reviewer and
+prevent self-review. The reviewer checks the signed tag, commit and
+workflows before approving the deployment.

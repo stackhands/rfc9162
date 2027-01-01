@@ -58,8 +58,8 @@ jobs:
     needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The job that receives the crates.io token runs in the `release`
-    # environment, behind its required reviewer and tag rule.
+    # The environment applies its tag policy and any configured approvals
+    # before this job can request a registry token.
     environment: release
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

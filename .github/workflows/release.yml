@@ -33,9 +33,8 @@ jobs:
             runs_on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 25
-    # The build runs in the `release` environment, so a reviewer admits the
-    # tag before any compile. The environment's tag rule is a repository
-    # setting, outside the reach of a workflow file edited on the tag.
+    # Apply the deployment rules before compiling. A required reviewer
+    # is a separate environment setting from the tag pattern.
     environment: release
     steps:
       - name: The tag names a release
@@ -91,9 +90,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The job that writes the release runs in the `release` environment: its
-    # required reviewer and tag rule are repository settings, outside the
-    # reach of a workflow file edited on the tagged commit.
+    # Check the same environment rules before writing the release.
     environment: release
     permissions:
       contents: write
