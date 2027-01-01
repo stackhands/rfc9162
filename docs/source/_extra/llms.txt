@@ -10,3 +10,5 @@
 - [Reference](https://stackhands.github.io/rfc9162/reference/index.html)
 - [Design](https://stackhands.github.io/rfc9162/explanation/index.html)
 - [Source](https://github.com/stackhands/rfc9162)
+- [Agent Skills Manifest](https://stackhands.github.io/rfc9162/.well-known/agent-skills/index.json)
+- [Security Policy](https://stackhands.github.io/rfc9162/.well-known/security.txt)

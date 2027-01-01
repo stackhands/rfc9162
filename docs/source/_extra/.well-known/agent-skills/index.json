@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "rfc9162",
+      "type": "skill-md",
+      "description": "Append-only Merkle logs hashed as RFC 9162, with tiled storage and signed checkpoints",
+      "url": "https://stackhands.github.io/rfc9162/.well-known/agent-skills/rfc9162/SKILL.md",
+      "digest": "sha256:7f1dae639b22c2ac7fd73841be48d082c7f8edac501344da6d95595f2880215f"
+    }
+  ]
+}
