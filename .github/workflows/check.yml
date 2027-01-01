@@ -13,6 +13,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  formal:
+    name: Lean 4 and Temporal Logic of Actions checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.97.1
+      - name: Install Lean 4.34.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/lean-4.34.1-linux.tar.zst"
+          curl --fail --location --silent --show-error --output "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst
+          echo "47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  $archive" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/lean"
+          zstd --decompress --stdout "$archive" | tar -xf - -C "$RUNNER_TEMP/lean"
+          lean_dir="$RUNNER_TEMP/lean/lean-4.34.1-linux/bin"
+          test -x "$lean_dir/lean"
+          echo "$lean_dir" >> "$GITHUB_PATH"
+      - name: Install the Temporal Logic of Actions checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v java >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y default-jre-headless
+          fi
+          # tlaplus replaces the v1.8.0 release asset on every master build.
+          # A published Open VSX version of its VS Code extension keeps one jar.
+          vsix="$RUNNER_TEMP/vscode-tlaplus.vsix"
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl --fail --location --silent --show-error --retry 3 --output "$vsix" \
+            https://open-vsx.org/api/tlaplus/vscode-ide/2026.12.270157/file/tlaplus.vscode-ide-2026.12.270157.vsix
+          echo "3e975d57b546e42b8e83f65a973ba39dd21e7504995bfa831b787cca069abca6  $vsix" | sha256sum --check -
+          unzip -p "$vsix" extension/tools/tla2tools.jar > "$jar"
+          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $jar" | sha256sum --check -
+          echo "TLA2TOOLS=$jar" >> "$GITHUB_ENV"
+      - name: Check the models and compare the statements
+        env:
+          RFC9162_COMPARATOR_MODE: fallback
+        run: bash formal/check.sh
+
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
