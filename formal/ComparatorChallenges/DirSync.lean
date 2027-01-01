@@ -14,4 +14,4 @@ def survives (s : Synced) : Bool :=
   s.existing && s.middle
 
 theorem new_directories_survive_a_crash : survives (afterEnsure true) = true := by
-  sorry
+  decide

@@ -40,8 +40,10 @@ def missingMeansGone (s : TurnFile) : Bool :=
   !s.directory || (s.first != .missing && s.second != .missing)
 
 theorem no_opener_begins_missing : missingMeansGone turnFileInit = true := by
-  sorry
+  decide
 
 theorem missing_means_gone (s : TurnFile) (kept : missingMeansGone s = true) :
     (turnFileNext s).all missingMeansGone = true := by
-  sorry
+  revert kept
+  rcases s with ⟨directory, file, first, second⟩
+  cases directory <;> cases file <;> cases first <;> cases second <;> decide

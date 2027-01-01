@@ -33,21 +33,21 @@ def isFixedName (name : List Char) : Bool :=
 
 theorem input_is_cut_to_max_input (n : Fin 4) :
     bounded n.val = n.val ∧ bounded (maxInput + n.val) = maxInput := by
-  sorry
+  revert n; decide
 
 theorem fuzz_limit_is_bounded (n : Fin 4) :
     1 ≤ limitFrom none ∧ limitFrom none ≤ maxLimit ∧
     1 ≤ limitFrom (some n.val) ∧ limitFrom (some n.val) ≤ maxLimit ∧
     limitFrom (some (maxLimit + 1 + n.val)) = defaultLimit := by
-  sorry
+  revert n; decide
 
 theorem corpus_then_empty_replayed (a b m : Fin 3) :
     replayInputs [a.val, b.val] [m.val] = [a.val, b.val, 0, m.val] ∧ replayInputs [] [] = [0] := by
-  sorry
+  revert a b m; decide
 
 theorem pack_input_is_cut (n : Fin 4) :
     packRead n.val = n.val ∧ packRead (maxPack + n.val) = maxPack := by
-  sorry
+  revert n; decide
 
 theorem pack_file_has_a_fixed_name : isFixedName packName = true := by
-  sorry
+  decide

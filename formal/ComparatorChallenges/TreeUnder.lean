@@ -27,16 +27,16 @@ def dir : List Char := "ssh".toList
 
 theorem every_selected_path_lies_below :
     (underDir rows dir).all (liesBelow dir) = true := by
-  sorry
+  decide
 
 theorem every_path_below_is_selected :
     rows.all (fun p => !liesBelow dir p || (underDir rows dir).contains p) = true := by
-  sorry
+  decide
 
 theorem under_dir_keeps_tree_order :
     underDir rows dir = [ "ssh/keys/id".toList, "ssh/sshd_config".toList ] := by
-  sorry
+  decide
 
 theorem nested_directory_selects_its_paths :
     underDir rows "ssh/keys".toList = [ "ssh/keys/id".toList ] := by
-  sorry
+  decide

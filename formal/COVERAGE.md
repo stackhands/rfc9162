@@ -238,7 +238,7 @@ It checks `TypeOK`, `InputIsCut`, `LimitIsBounded`, `CorpusThenEmpty`, `PackIsCu
 ## Comparator
 
 `formal/ComparatorChallenges/` has one challenge for each of the eight Lean 4 models.
-Each challenge states every theorem of its model with `sorry`.
+Each challenge proves the full set of statements in a separate module.
 `checks/tests/comparator.rs` checks each model against its challenge.
 The fallback drops the module path from generated Lean 4 names before it compares the exported statements.
 `formal/ComparatorChallenges/README.md` says how to run that check.

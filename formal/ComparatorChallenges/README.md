@@ -1,7 +1,7 @@
 # Comparator challenges
 
-Each challenge module repeats the definitions of one Lean 4 model and states its theorems with `sorry`.
-The model of the same name in `formal/` discharges those statements.
+Each challenge module holds a fixed copy of the definitions, statements and checked proofs for one Lean 4 model.
+Edit a solution in `formal/` on its own. Review any change to the statement against the corresponding challenge.
 The models are separate modules, because `Merkle.lean` and `SplitPoint.lean` both define `splitPoint`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.

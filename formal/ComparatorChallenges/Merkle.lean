@@ -177,48 +177,48 @@ def consistencyPowerSeed : Bool :=
   | some path => verifyConsistency 4 (root (leaves 4)) 5 (root (leaves 5)) path
 
 theorem leaf_is_not_node : domainSeparated = true := by
-  sorry
+  decide
 
 theorem empty_root_is_empty : root [] = .empty := by
-  sorry
+  decide
 
 theorem one_leaf_root : root (leaves 1) = leafHash 0 := by
-  sorry
+  decide
 
 theorem five_root_splits_at_four : fiveShape = true := by
-  sorry
+  decide
 
 theorem inclusion_complete_through_eight :
     (List.range 8).all (fun n => inclusionComplete (n + 1)) = true := by
-  sorry
+  decide
 
 theorem inclusion_index_past_end :
     verifyInclusion (leafHash 0) 5 5 [] (root (leaves 5)) = false := by
-  sorry
+  decide
 
 theorem inclusion_leftover_refused : inclusionLeftoverRefused = true := by
-  sorry
+  decide
 
 theorem inclusion_other_leaf_refused :
     (match inclusionProof (leaves 5) 2 with
       | none => false
       | some path => !verifyInclusion (leafHash 9) 2 5 path (root (leaves 5))) = true := by
-  sorry
+  decide
 
 theorem consistency_complete_through_eight :
     (List.range 8).all (fun n => consistencyComplete (n + 1)) = true := by
-  sorry
+  decide
 
 theorem consistency_zero_refused :
     verifyConsistency 0 (root []) 5 (root (leaves 5)) [] = false := by
-  sorry
+  decide
 
 theorem consistency_rewrite_refused : consistencyRewriteRefused = true := by
-  sorry
+  decide
 
 theorem consistency_power_seed : consistencyPowerSeed = true := by
-  sorry
+  decide
 
 theorem consistency_same_size_needs_same_root :
     verifyConsistency 3 (leafHash 9) 3 (root (leaves 3)) [] = false := by
-  sorry
+  decide

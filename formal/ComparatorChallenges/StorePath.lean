@@ -22,25 +22,25 @@ def reads (follow : Bool) (parent name : Kind) : Bool :=
 
 theorem symlink_parent_is_not_read (name : Kind) :
     reads false .symlink name = false := by
-  sorry
+  cases name <;> decide
 
 theorem symlink_name_is_not_read (parent : Kind) :
     reads false parent .symlink = false := by
-  sorry
+  cases parent <;> decide
 
 theorem regular_file_is_read : reads false .dir .file = true := by
-  sorry
+  decide
 
 def createsOutside (followSwap held swapped : Bool) : Bool :=
   !held && followSwap && swapped
 
 theorem swap_creates_no_outside (held swapped : Bool) :
     createsOutside false held swapped = false := by
-  sorry
+  cases held <;> cases swapped <;> decide
 
 theorem held_descriptor_creates_no_outside (followSwap swapped : Bool) :
     createsOutside followSwap true swapped = false := by
-  sorry
+  cases followSwap <;> cases swapped <;> decide
 
 inductive StateDir where
   | old
@@ -112,4 +112,4 @@ def oneTurn (recheck : Bool) (n : Nat) : Bool :=
   (turnReach recheck n).all fun s => decide (turnHolders s ≤ 1)
 
 theorem replaced_state_keeps_one_turn : oneTurn true 8 = true := by
-  sorry
+  decide
