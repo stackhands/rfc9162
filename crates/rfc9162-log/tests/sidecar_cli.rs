@@ -339,6 +339,76 @@ fn verify_and_prove_open_read_only_and_create_nothing() {
 }
 
 #[test]
+fn a_receipt_travels_with_the_verified_proof_and_the_saved_input() {
+    use rfc9162_log::provenance::{cbor_decode, CborValue};
+
+    let origin = "example.org/sources";
+    let (dir, project, key, trusted) = snapshotted(12, origin);
+    let work = project.to_str().unwrap();
+    let key = key.to_str().unwrap();
+    let input = project.join("source.tar");
+    write(&project, "source.tar", b"saved input");
+    ok(&cli(&["sync", "--dir", work]));
+    ok(&cli(&["snapshot", "--dir", work, "--key", key, "--origin", origin]));
+    let proof = ok(&cli(&["prove", "--dir", work, "--path", "source.tar"]));
+    let entry: serde_json::Value = serde_json::from_str(&proof).unwrap();
+    let file = dir.path().join("proof.json");
+    std::fs::write(&file, proof).unwrap();
+    let receipt = dir.path().join("receipt.cbor");
+    let base = [
+        "--proof",
+        file.to_str().unwrap(),
+        "--trusted",
+        &trusted,
+        "--blob-file",
+        input.to_str().unwrap(),
+        "--receipt",
+        receipt.to_str().unwrap(),
+    ];
+    let issue = |pem| cli(&[&["issue-receipt", "--key", pem][..], &base].concat());
+    let verify = || cli(&[&["verify-proof"][..], &base].concat());
+    assert_eq!(verify().status.code(), Some(1));
+    let (_scratch, _, other, _) = snapshotted(13, origin);
+    assert_eq!(issue(other.to_str().unwrap()).status.code(), Some(1));
+    assert!(!receipt.exists());
+    ok(&issue(key));
+    ok(&verify());
+
+    let encoded = std::fs::read(&receipt).unwrap();
+    let CborValue::Tag(18, body) = cbor_decode(&encoded).unwrap() else {
+        panic!("expected tagged COSE Sign1");
+    };
+    let fields = body.as_array().unwrap();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[2], CborValue::Null);
+    let headers = cbor_decode(fields[0].as_bytes().unwrap()).unwrap();
+    assert_eq!(headers.map_get_int(1).unwrap().as_i64(), Some(-19));
+    assert_eq!(headers.map_get_int(395).unwrap().as_u64(), Some(1));
+    let proofs = fields[1].map_get_int(396).unwrap().map_get_int(-1).unwrap();
+    let encoded_path = proofs.as_array().unwrap()[0].as_bytes().unwrap();
+    let path = cbor_decode(encoded_path).unwrap();
+    let triple = path.as_array().unwrap();
+    assert_eq!(triple.len(), 3);
+    assert_eq!(triple[0].as_u64(), entry["size"].as_u64());
+    assert_eq!(triple[1].as_u64(), entry["index"].as_u64());
+    let hashes: Vec<_> = triple[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| rfc9162::hex(v.as_bytes().unwrap()))
+        .collect();
+    assert_eq!(serde_json::json!(hashes), entry["inclusion"]);
+
+    assert_eq!(issue(key).status.code(), Some(1));
+    assert_eq!(std::fs::read(&receipt).unwrap(), encoded);
+    std::fs::write(&receipt, &encoded[..encoded.len() - 1]).unwrap();
+    assert_eq!(verify().status.code(), Some(1));
+    std::fs::write(&receipt, encoded).unwrap();
+    std::fs::write(input, b"different input").unwrap();
+    assert_eq!(verify().status.code(), Some(1));
+}
+
+#[test]
 fn prove_writes_a_proof_that_survives_a_later_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("etc");
