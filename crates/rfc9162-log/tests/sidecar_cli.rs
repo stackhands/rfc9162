@@ -421,6 +421,47 @@ fn a_cache_admission_and_a_build_bind_the_same_three_files() {
             assert_eq!(inputs[0]["digest"]["sha256"], sha(files[0].1));
             assert_eq!(records[0]["digest"]["sha256"], sha(files[1].1));
         }
+        // Both entries have a valid proof at the same checkpoint. The
+        // admission logs a statement and the provenance names the output.
+        let proof = dir.path().join("proof.json");
+        let linked = || {
+            let check = [
+                "verify-scitt",
+                "--receipt",
+                bundle.to_str().unwrap(),
+                "--trusted",
+                &trusted,
+                "--proof",
+                proof.to_str().unwrap(),
+            ];
+            cli(&[&check[..], &evidence, &output].concat())
+        };
+        let mut paths = ["admissions/package.intoto.json", "package"];
+        if command == &provenance {
+            paths.reverse();
+        }
+        for (i, path) in paths.iter().enumerate() {
+            let bytes = ok(&cli(&[
+                "prove",
+                "--dir",
+                project.to_str().unwrap(),
+                "--path",
+                path,
+            ]));
+            std::fs::write(&proof, bytes).unwrap();
+            ok(&cli(&[
+                "verify-proof",
+                "--proof",
+                proof.to_str().unwrap(),
+                "--trusted",
+                &trusted,
+            ]));
+            if i == 0 {
+                ok(&linked());
+            } else {
+                assert_eq!(linked().status.code(), Some(1));
+            }
+        }
         for (file, content) in files {
             std::fs::write(file, b"another run").unwrap();
             assert_eq!(verify().status.code(), Some(1));
