@@ -1,7 +1,7 @@
 """Exchange detached inclusion receipts with the sidecar using independent codecs."""
 
 import argparse
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -93,6 +93,68 @@ def exchange(tool, key, pem, base, project, file):
     )
     run("verify-proof", "--receipt", other, *check)
     assert other.read_bytes() == receipt.read_bytes()
+
+    # Exchange an RFC 9943 SCITT Transparent Statement (alg=-19, receipts=394)
+    # wrapping the exact same RFC 9942 inclusion receipt in both directions.
+    bundle_path = base / f"{file.name}.scitt.json"
+    run(
+        "provenance-slsa",
+        "--dir",
+        project,
+        "--path",
+        file.name,
+        "--key",
+        pem,
+        "--origin",
+        ORIGIN,
+        "--builder-id",
+        "https://example.org/builder",
+        "--out",
+        bundle_path,
+    )
+    bundle = json.loads(bundle_path.read_text())
+    scitt_raw = b64decode(bundle["scittReceiptCborB64"])
+    outer = loads(scitt_raw)
+    assert outer.tag == 18
+    o_prot, o_unprot, o_payload, o_sig = outer.value
+    kid = sha256(
+        ORIGIN.encode() + b"\n" + key.public_key().public_bytes_raw()
+    ).digest()[:8]
+    expected_o_headers = {
+        1: -19,
+        3: "application/vnd.in-toto+json",
+        4: kid,
+        15: {1: ORIGIN, 2: f"{ORIGIN}#{index}"},
+    }
+    assert loads(o_prot) == expected_o_headers
+    assert 395 not in loads(o_prot) and 396 not in o_unprot
+    assert o_payload == bundle["statementJcs"].encode()
+    key.public_key().verify(o_sig, dumps(["Signature1", o_prot, b"", o_payload]))
+    [nested_receipt] = o_unprot[394]
+    assert nested_receipt == receipt.read_bytes()
+
+    # Build an RFC 9943 Transparent Statement with Python cbor2 + cryptography
+    # and verify it with rfc9162-sidecar verify-scitt.
+    py_o_prot = dumps(expected_o_headers, canonical=True)
+    py_o_unprot = {394: [other.read_bytes()]}
+    py_o_sig = key.sign(dumps(["Signature1", py_o_prot, b"", o_payload]))
+    py_scitt = base / f"{file.name}.other.scitt.cbor"
+    py_scitt.write_bytes(
+        dumps(
+            CBORTag(18, [py_o_prot, py_o_unprot, o_payload, py_o_sig]),
+            canonical=True,
+        )
+    )
+    run(
+        "verify-scitt",
+        "--receipt",
+        py_scitt,
+        "--trusted",
+        verifier(key),
+        "--root",
+        root.hex(),
+    )
+    assert py_scitt.read_bytes() == scitt_raw
     return size
 
 

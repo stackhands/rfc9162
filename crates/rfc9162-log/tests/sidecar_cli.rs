@@ -476,6 +476,75 @@ fn a_cache_admission_and_a_build_bind_the_same_three_files() {
         ok(&verify());
         let outer: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&bundle).unwrap()).unwrap();
+        // Verify RFC 9943 Transparent Statement wire headers (alg=-19, receipts=394)
+        // and nested RFC 9942 receipt (alg=-19, vds=1, vdp=396).
+        {
+            use rfc9162_log::provenance::{
+                cbor_decode, CborValue, COSE_ALG_ED25519, COSE_HEADER_ALG, COSE_HEADER_RECEIPTS,
+                COSE_HEADER_VDP, COSE_HEADER_VDS, VDP_INCLUSION_PROOF, VDS_RFC9162_SHA256,
+            };
+            let raw_cbor =
+                rfc9162_tiles::base64::decode(outer["scittReceiptCborB64"].as_str().unwrap())
+                    .unwrap();
+            let CborValue::Tag(18, body) = cbor_decode(&raw_cbor).unwrap() else {
+                panic!("expected outer COSE_Sign1 tag 18");
+            };
+            let fields = body.as_array().unwrap();
+            let prot = cbor_decode(fields[0].as_bytes().unwrap()).unwrap();
+            assert_eq!(
+                prot.map_get_int(COSE_HEADER_ALG).unwrap().as_i64(),
+                Some(COSE_ALG_ED25519)
+            );
+            assert!(prot.map_get_int(COSE_HEADER_VDS).is_none());
+            assert!(fields[1].map_get_int(COSE_HEADER_VDP).is_none());
+            let inner_raw = fields[1]
+                .map_get_int(COSE_HEADER_RECEIPTS)
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_bytes()
+                .unwrap();
+            let CborValue::Tag(18, inner_body) = cbor_decode(inner_raw).unwrap() else {
+                panic!("expected nested RFC 9942 COSE_Sign1 tag 18");
+            };
+            let inner_fields = inner_body.as_array().unwrap();
+            let inner_prot = cbor_decode(inner_fields[0].as_bytes().unwrap()).unwrap();
+            assert_eq!(
+                inner_prot.map_get_int(COSE_HEADER_ALG).unwrap().as_i64(),
+                Some(COSE_ALG_ED25519)
+            );
+            assert_eq!(
+                inner_prot.map_get_int(COSE_HEADER_VDS).unwrap().as_i64(),
+                Some(VDS_RFC9162_SHA256)
+            );
+            assert_eq!(inner_fields[2], CborValue::Null);
+            let proof_bstr = inner_fields[1]
+                .map_get_int(COSE_HEADER_VDP)
+                .unwrap()
+                .map_get_int(VDP_INCLUSION_PROOF)
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_bytes()
+                .unwrap();
+            let triple = cbor_decode(proof_bstr).unwrap();
+            assert_eq!(triple.as_array().unwrap().len(), 3);
+        }
+        // Tampering with bundle rootHex must fail inner RFC 9942 root signature verification.
+        {
+            let mut bad_bundle = outer.clone();
+            bad_bundle["rootHex"] = serde_json::json!("0".repeat(64));
+            let bad_path = dir.path().join("bad-root-bundle.json");
+            std::fs::write(&bad_path, serde_json::to_string(&bad_bundle).unwrap()).unwrap();
+            let bad_out = cli(&[
+                "verify-scitt",
+                "--receipt",
+                bad_path.to_str().unwrap(),
+                "--trusted",
+                &trusted,
+            ]);
+            assert_eq!(bad_out.status.code(), Some(1));
+        }
         let statement: serde_json::Value =
             serde_json::from_str(outer["statementJcs"].as_str().unwrap()).unwrap();
         assert_eq!(statement["subject"][0]["digest"]["sha256"], sha(files[2].1));

@@ -1532,15 +1532,28 @@ fn verify_scitt_cmd(
     let raw = std::fs::read(receipt_path)
         .map_err(|e| format!("verify-scitt: read {}: {e}", receipt_path.display()))?;
     // Accept either raw CBOR bytes or a ProvenanceBundle JSON carrying `scittReceiptCborB64`.
-    let cbor_bytes = if raw.first() == Some(&b'{') {
+    let (cbor_bytes, bundle_root) = if raw.first() == Some(&b'{') {
         let bundle: ProvenanceBundle = serde_json::from_slice(&raw)
             .map_err(|e| format!("verify-scitt: parse bundle JSON: {e}"))?;
-        bundle
+        let root = rfc9162::from_hex(&bundle.root_hex)
+            .ok_or_else(|| "verify-scitt: bundle rootHex is not a 32-byte hex hash".to_string())?;
+        if let Some(cli_root) = expected_root {
+            if cli_root != &root {
+                return Err(format!(
+                    "verify-scitt: --root {} does not match bundle rootHex {}",
+                    rfc9162::hex(cli_root),
+                    bundle.root_hex
+                ));
+            }
+        }
+        let cbor = bundle
             .decode_scitt_cbor()
-            .map_err(|e| format!("verify-scitt: {e}"))?
+            .map_err(|e| format!("verify-scitt: {e}"))?;
+        (cbor, Some(root))
     } else {
-        raw
+        (raw, None)
     };
+    let effective_root = expected_root.or(bundle_root.as_ref());
     let detached = match payload_file {
         Some(p) => {
             Some(std::fs::read(p).map_err(|e| format!("verify-scitt: read {}: {e}", p.display()))?)
@@ -1561,7 +1574,7 @@ fn verify_scitt_cmd(
             v.verifying_key(),
             Some(v.name()),
             detached.as_deref(),
-            expected_root,
+            effective_root,
             leaf.as_deref(),
         ) {
             Ok(verified) => {

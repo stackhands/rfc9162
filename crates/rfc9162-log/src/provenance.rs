@@ -10,11 +10,13 @@
 //!   argument widths, bytewise-canonical map key ordering, semantic tags).
 //! - **in-toto `Statement/v1` + SLSA v1.2 (`https://slsa.dev/provenance/v1`):**
 //!   canonical provenance statements mapping build receipts and artifacts.
-//! - **RFC 9942:** [`receipt`] signs the tree root with Ed25519 and
-//!   carries a detached inclusion path.
-//! - **Statement envelopes:** the existing `verify-scitt` format signs
-//!   statement bytes with EdDSA (-8) and carries a four-field proof map.
-//!   Keep that format separate from RFC 9942 root signatures.
+//! - **RFC 9942:** [`receipt`] and [`issue_scitt_receipt`] sign the detached
+//!   32-byte Merkle root with fully-specified Ed25519 (RFC 9864, `alg = -19`)
+//!   and carry an `RFC9162_SHA256` (`vds = 1`) inclusion proof under `vdp` (`396`).
+//! - **RFC 9943 (SCITT Transparent Statements):** [`issue_scitt_receipt`] and
+//!   [`verify_scitt_receipt`] wrap signed statements (`alg = -19`, `CWT_Claims`
+//!   with `iss` and `sub`) with an inner RFC 9942 receipt in the unprotected
+//!   `receipts` (`394`) header.
 //! - **OCI Distribution v1.1 Referrers:** `application/vnd.oci.image.manifest.v1+json`
 //!   manifests referring to an artifact `subject` from its provenance.
 //! - **Build-cache admissions:** statements recording the artifact and builder.
@@ -43,7 +45,11 @@ pub const OCI_IMAGE_MANIFEST_V1: &str = "application/vnd.oci.image.manifest.v1+j
 pub const OCI_EMPTY_CONFIG_V1: &str = "application/vnd.oci.empty.v1+json";
 /// Media type for in-toto Statement JSON payloads.
 pub const MEDIA_TYPE_INTOTO_JSON: &str = "application/vnd.in-toto+json";
-/// Media type used by the original statement envelope format.
+/// Media type for SCITT Transparent Statements (RFC 9943).
+pub const MEDIA_TYPE_SCITT_STATEMENT_COSE: &str = "application/scitt-statement+cose";
+/// Media type for SCITT COSE Receipts (RFC 9943).
+pub const MEDIA_TYPE_SCITT_RECEIPT_COSE: &str = "application/scitt-receipt+cose";
+/// Legacy media type constant kept for API compatibility.
 pub const MEDIA_TYPE_SCITT_RECEIPT_CBOR: &str = "application/scitt-receipt+cbor";
 /// Build-cache admission predicate URI.
 pub const CACHE_ADMISSION_PREDICATE_V1: &str = "https://stackhands.dev/cache-admission/v1";
@@ -56,18 +62,26 @@ pub const COSE_HEADER_ALG: i64 = 1;
 pub const COSE_HEADER_CONTENT_TYPE: i64 = 3;
 /// COSE header label `kid` (RFC 9052).
 pub const COSE_HEADER_KID: i64 = 4;
-/// COSE header label `CWT claims` (RFC 9597, used by SCITT for `iss`).
+/// COSE header label `CWT claims` (RFC 9597, used by SCITT for `iss` and `sub`).
 pub const COSE_HEADER_CWT_CLAIMS: i64 = 15;
-/// COSE header label `vds` (Verifiable Data Structure, RFC 9942).
+/// COSE header label `receipts` (SCITT Transparent Statement, RFC 9943 §7.1).
+pub const COSE_HEADER_RECEIPTS: i64 = 394;
+/// COSE header label `vds` (Verifiable Data Structure, RFC 9942 §4.2).
 pub const COSE_HEADER_VDS: i64 = 395;
-/// COSE header label `vdp` (Verifiable Data Structure Proofs, RFC 9942).
+/// COSE header label `vdp` (Verifiable Data Structure Proofs, RFC 9942 §4.3).
 pub const COSE_HEADER_VDP: i64 = 396;
-/// COSE algorithm identifier for EdDSA (RFC 9053).
+/// COSE algorithm identifier for fully-specified Ed25519 (RFC 9864 §2.2).
+pub const COSE_ALG_ED25519: i64 = -19;
+/// Deprecated polymorphic EdDSA algorithm identifier (RFC 9053; rejected per RFC 9864).
 pub const COSE_ALG_EDDSA: i64 = -8;
-/// Verifiable Data Structure identifier for RFC 9162 SHA-256 Merkle tree.
+/// Verifiable Data Structure identifier for RFC 9162 SHA-256 Merkle tree (RFC 9942 §5.2).
 pub const VDS_RFC9162_SHA256: i64 = 1;
+/// VDP map key for RFC 9162 inclusion proofs (RFC 9942 §5.2.1).
+pub const VDP_INCLUSION_PROOF: i64 = -1;
 /// CWT claim key `iss` (RFC 8392).
 pub const CWT_CLAIM_ISS: i64 = 1;
+/// CWT claim key `sub` (RFC 8392 / RFC 9943 §6.1).
+pub const CWT_CLAIM_SUB: i64 = 2;
 
 /// Errors returned by provenance encoding, decoding, or verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,10 +705,10 @@ pub struct SlsaResourceDescriptor {
 }
 
 // ---------------------------------------------------------------------------
-// Signed statement envelope (RFC 9052/9053 plus a sidecar proof map)
+// SCITT Transparent Statement (RFC 9943) + RFC 9942 Inclusion Receipt + RFC 9864
 // ---------------------------------------------------------------------------
 
-/// An inclusion path embedded in the sidecar statement envelope.
+/// An RFC 9162 Merkle inclusion proof carried by a verified SCITT receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleInclusionProof {
     pub tree_size: u64,
@@ -703,7 +717,7 @@ pub struct MerkleInclusionProof {
     pub root: [u8; 32],
 }
 
-/// Fields extracted from a signed statement. Check the path with an external leaf.
+/// Fields extracted from a verified RFC 9943 SCITT Transparent Statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedScittReceipt {
     pub origin: String,
@@ -726,58 +740,108 @@ pub fn scitt_key_id(origin: &str, key: &VerifyingKey) -> [u8; 8] {
     kid
 }
 
-fn encode_inclusion_proof_cbor(proof: &MerkleInclusionProof) -> Result<Vec<u8>, ProvenanceError> {
-    let hashes = proof
-        .path
-        .iter()
-        .map(|h| CborValue::Bytes(h.to_vec()))
-        .collect();
-    let map = CborValue::Map(vec![
-        (CborValue::int(-1), CborValue::Unsigned(proof.tree_size)),
-        (CborValue::int(-2), CborValue::Unsigned(proof.leaf_index)),
-        (CborValue::int(-3), CborValue::Array(hashes)),
-        (CborValue::int(-4), CborValue::Bytes(proof.root.to_vec())),
+fn encode_rfc9942_inclusion_proof(
+    tree_size: u64,
+    leaf_index: u64,
+    path: &[[u8; 32]],
+) -> Result<Vec<u8>, ProvenanceError> {
+    let hashes = path.iter().map(|h| CborValue::Bytes(h.to_vec())).collect();
+    let triple = CborValue::Array(vec![
+        CborValue::Unsigned(tree_size),
+        CborValue::Unsigned(leaf_index),
+        CborValue::Array(hashes),
     ]);
-    cbor_encode_deterministic(&map)
+    cbor_encode_deterministic(&triple)
 }
 
-fn decode_inclusion_proof_cbor(bytes: &[u8]) -> Result<MerkleInclusionProof, ProvenanceError> {
+fn decode_rfc9942_inclusion_proof(
+    bytes: &[u8],
+) -> Result<(u64, u64, Vec<[u8; 32]>), ProvenanceError> {
     let val = cbor_decode(bytes)?;
-    let tree_size = val
-        .map_get_int(-1)
-        .and_then(CborValue::as_u64)
-        .ok_or_else(|| ProvenanceError::Verify("VDP missing integer tree_size (-1)".into()))?;
-    let leaf_index = val
-        .map_get_int(-2)
-        .and_then(CborValue::as_u64)
-        .ok_or_else(|| ProvenanceError::Verify("VDP missing integer leaf_index (-2)".into()))?;
-    let hash_items = val
-        .map_get_int(-3)
-        .and_then(CborValue::as_array)
-        .ok_or_else(|| ProvenanceError::Verify("VDP missing hash path (-3)".into()))?;
+    let items = val.as_array().ok_or_else(|| {
+        ProvenanceError::Verify("RFC 9942 inclusion proof must be a 3-element CBOR array".into())
+    })?;
+    if items.len() != 3 {
+        return Err(ProvenanceError::Verify(format!(
+            "RFC 9942 inclusion proof expects 3 elements, got {}",
+            items.len()
+        )));
+    }
+    let tree_size = items[0]
+        .as_u64()
+        .ok_or_else(|| ProvenanceError::Verify("inclusion proof missing uint tree_size".into()))?;
+    let leaf_index = items[1]
+        .as_u64()
+        .ok_or_else(|| ProvenanceError::Verify("inclusion proof missing uint leaf_index".into()))?;
+    let hash_items = items[2]
+        .as_array()
+        .ok_or_else(|| ProvenanceError::Verify("inclusion proof missing hash path array".into()))?;
     let mut path = Vec::with_capacity(hash_items.len());
     for item in hash_items {
         let b = item
             .as_bytes()
-            .ok_or_else(|| ProvenanceError::Verify("VDP path entry must be bstr".into()))?;
-        let arr: [u8; 32] = b
-            .try_into()
-            .map_err(|_| ProvenanceError::Verify("VDP sibling hash must be 32 bytes".into()))?;
+            .ok_or_else(|| ProvenanceError::Verify("inclusion path entry must be bstr".into()))?;
+        let arr: [u8; 32] = b.try_into().map_err(|_| {
+            ProvenanceError::Verify("inclusion sibling hash must be 32 bytes".into())
+        })?;
         path.push(arr);
     }
-    let root_bytes = val
-        .map_get_int(-4)
-        .and_then(CborValue::as_bytes)
-        .ok_or_else(|| ProvenanceError::Verify("VDP missing 32-byte root (-4)".into()))?;
-    let root: [u8; 32] = root_bytes
-        .try_into()
-        .map_err(|_| ProvenanceError::Verify("VDP root must be 32 bytes".into()))?;
-    Ok(MerkleInclusionProof {
-        tree_size,
-        leaf_index,
-        path,
-        root,
-    })
+    if tree_size == 0 || leaf_index >= tree_size {
+        return Err(ProvenanceError::Verify(format!(
+            "invalid Merkle position: index {leaf_index} for tree_size {tree_size}"
+        )));
+    }
+    if tree_size > 1 && path.is_empty() {
+        return Err(ProvenanceError::Verify(
+            "non-trivial Merkle tree requires at least one sibling hash".into(),
+        ));
+    }
+    if tree_size == 1 && !path.is_empty() {
+        return Err(ProvenanceError::Verify(
+            "single-leaf Merkle tree must have an empty inclusion path".into(),
+        ));
+    }
+    Ok((tree_size, leaf_index, path))
+}
+
+fn compute_merkle_root(
+    leaf: &[u8; 32],
+    leaf_index: u64,
+    tree_size: u64,
+    path: &[[u8; 32]],
+) -> Result<[u8; 32], ProvenanceError> {
+    if tree_size == 0 || leaf_index >= tree_size {
+        return Err(ProvenanceError::Verify(
+            "RFC 9162 Merkle inclusion proof failed verification".into(),
+        ));
+    }
+    let mut hash = *leaf;
+    let (mut at, mut last) = (leaf_index, tree_size - 1);
+    let mut steps = path.iter();
+    while last > 0 {
+        let Some(step) = steps.next() else {
+            return Err(ProvenanceError::Verify(
+                "RFC 9162 Merkle inclusion proof failed verification".into(),
+            ));
+        };
+        if at % 2 == 1 || at == last {
+            hash = rfc9162::node_hash(step, &hash);
+            while at != 0 && at % 2 == 0 {
+                at /= 2;
+                last /= 2;
+            }
+        } else {
+            hash = rfc9162::node_hash(&hash, step);
+        }
+        at /= 2;
+        last /= 2;
+    }
+    if steps.next().is_some() {
+        return Err(ProvenanceError::Verify(
+            "RFC 9162 Merkle inclusion proof failed verification".into(),
+        ));
+    }
+    Ok(hash)
 }
 
 fn cose_sig_structure(protected_bstr: &[u8], payload: &[u8]) -> Result<Vec<u8>, ProvenanceError> {
@@ -791,12 +855,17 @@ fn cose_sig_structure(protected_bstr: &[u8], payload: &[u8]) -> Result<Vec<u8>, 
     cbor_encode_deterministic(&sig_struct)
 }
 
-/// Sign a statement in the sidecar envelope format (tag `18`, EdDSA `-8`).
-/// Use [`receipt::Inclusion::issue`] to sign a tree root under RFC 9942.
+/// Issue an RFC 9943 SCITT Transparent Statement (CBOR tag `18`, RFC 9864
+/// `alg = -19`) carrying a nested RFC 9942 inclusion receipt under the
+/// unprotected `receipts` (`394`) header.
 ///
-/// When `embed_payload` is `false`, the COSE payload slot is `null` (detached
-/// receipt) and `payload` is signed via `Sig_structure` so verifiers supply the
-/// external statement bytes.
+/// The inner RFC 9942 receipt signs the detached 32-byte Merkle root with
+/// `alg = -19`, `vds = 1` (`RFC9162_SHA256`), and `vdp = 396` encoding
+/// `[tree_size, leaf_index, [sibling_hashes...]]` per RFC 9942 §5.2.1.
+///
+/// When `embed_payload` is `false`, the outer COSE payload slot is `null`
+/// (detached statement) and `payload` is signed via `Sig_structure` so
+/// verifiers supply the external statement bytes.
 pub fn issue_scitt_receipt(
     signing_key: &SigningKey,
     origin: &str,
@@ -805,21 +874,36 @@ pub fn issue_scitt_receipt(
     embed_payload: bool,
     inclusion: &MerkleInclusionProof,
 ) -> Result<Vec<u8>, ProvenanceError> {
+    if origin.is_empty() {
+        return Err(ProvenanceError::Format(
+            "SCITT origin must be non-empty".into(),
+        ));
+    }
+    if inclusion.tree_size == 0 || inclusion.leaf_index >= inclusion.tree_size {
+        return Err(ProvenanceError::Format(format!(
+            "invalid Merkle position: index {} for tree_size {}",
+            inclusion.leaf_index, inclusion.tree_size
+        )));
+    }
+    if inclusion.tree_size > 1 && inclusion.path.is_empty() {
+        return Err(ProvenanceError::Format(
+            "non-trivial Merkle tree requires at least one sibling hash".into(),
+        ));
+    }
+    if inclusion.tree_size == 1 && !inclusion.path.is_empty() {
+        return Err(ProvenanceError::Format(
+            "single-leaf Merkle tree must have an empty inclusion path".into(),
+        ));
+    }
+
     let verifying = signing_key.verifying_key();
     let kid = scitt_key_id(origin, &verifying);
 
-    let protected_map = CborValue::Map(vec![
+    // Inner RFC 9942 Receipt (#6.18 COSE_Sign1) signing the detached 32-byte Merkle root.
+    let receipt_protected_map = CborValue::Map(vec![
         (
             CborValue::int(COSE_HEADER_ALG),
-            CborValue::int(COSE_ALG_EDDSA),
-        ),
-        (
-            CborValue::int(COSE_HEADER_CONTENT_TYPE),
-            CborValue::Text(content_type.to_string()),
-        ),
-        (
-            CborValue::int(COSE_HEADER_KID),
-            CborValue::Bytes(kid.to_vec()),
+            CborValue::int(COSE_ALG_ED25519),
         ),
         (
             CborValue::int(COSE_HEADER_CWT_CLAIMS),
@@ -833,14 +917,58 @@ pub fn issue_scitt_receipt(
             CborValue::int(VDS_RFC9162_SHA256),
         ),
     ]);
-    let protected_bstr = cbor_encode_deterministic(&protected_map)?;
-
-    let proof_cbor = encode_inclusion_proof_cbor(inclusion)?;
+    let receipt_protected_bstr = cbor_encode_deterministic(&receipt_protected_map)?;
+    let proof_cbor =
+        encode_rfc9942_inclusion_proof(inclusion.tree_size, inclusion.leaf_index, &inclusion.path)?;
     let vdp_map = CborValue::Map(vec![(
-        CborValue::int(-1),
+        CborValue::int(VDP_INCLUSION_PROOF),
         CborValue::Array(vec![CborValue::Bytes(proof_cbor)]),
     )]);
-    let unprotected_map = CborValue::Map(vec![(CborValue::int(COSE_HEADER_VDP), vdp_map)]);
+    let receipt_unprotected_map = CborValue::Map(vec![(CborValue::int(COSE_HEADER_VDP), vdp_map)]);
+    let receipt_tbs = cose_sig_structure(&receipt_protected_bstr, &inclusion.root)?;
+    let receipt_sig: Signature = signing_key.sign(&receipt_tbs);
+    let inner_receipt = CborValue::Tag(
+        CBOR_TAG_COSE_SIGN1,
+        Box::new(CborValue::Array(vec![
+            CborValue::Bytes(receipt_protected_bstr),
+            receipt_unprotected_map,
+            CborValue::Null,
+            CborValue::Bytes(receipt_sig.to_bytes().to_vec()),
+        ])),
+    );
+    let inner_receipt_cbor = cbor_encode_deterministic(&inner_receipt)?;
+
+    // Outer RFC 9943 Transparent Statement (#6.18 COSE_Sign1) carrying receipts (394).
+    let sub = format!("{origin}#{}", inclusion.leaf_index);
+    let protected_map = CborValue::Map(vec![
+        (
+            CborValue::int(COSE_HEADER_ALG),
+            CborValue::int(COSE_ALG_ED25519),
+        ),
+        (
+            CborValue::int(COSE_HEADER_CONTENT_TYPE),
+            CborValue::Text(content_type.to_string()),
+        ),
+        (
+            CborValue::int(COSE_HEADER_KID),
+            CborValue::Bytes(kid.to_vec()),
+        ),
+        (
+            CborValue::int(COSE_HEADER_CWT_CLAIMS),
+            CborValue::Map(vec![
+                (
+                    CborValue::int(CWT_CLAIM_ISS),
+                    CborValue::Text(origin.to_string()),
+                ),
+                (CborValue::int(CWT_CLAIM_SUB), CborValue::Text(sub)),
+            ]),
+        ),
+    ]);
+    let protected_bstr = cbor_encode_deterministic(&protected_map)?;
+    let unprotected_map = CborValue::Map(vec![(
+        CborValue::int(COSE_HEADER_RECEIPTS),
+        CborValue::Array(vec![CborValue::Bytes(inner_receipt_cbor)]),
+    )]);
 
     let to_be_signed = cose_sig_structure(&protected_bstr, payload)?;
     let sig: Signature = signing_key.sign(&to_be_signed);
@@ -863,12 +991,20 @@ pub fn issue_scitt_receipt(
     cbor_encode_deterministic(&cose_sign1)
 }
 
-/// Verify a signed statement in the sidecar envelope format (CBOR tag `18`).
-/// 1. Validates deterministic CBOR structure and COSE headers (`alg = -8`, `vds = 1`).
-/// 2. Checks the Ed25519 signature over `Sig_structure` using `verifying_key`.
-/// 3. Checks `expected_origin` and `expected_root` if supplied.
-/// 4. Verifies the embedded RFC 9162 Merkle inclusion proof against `leaf_bytes`
-///    (when provided, typically the exact log leaf bytes or statement bytes).
+/// Verify an RFC 9943 SCITT Transparent Statement (CBOR tag `18`).
+///
+/// 1. Validates deterministic CBOR structure, outer COSE headers (`alg = -19`
+///    per RFC 9864, `cty`, `kid`, `CWT_Claims { iss, sub }`), and rejects
+///    deprecated `alg = -8` or legacy outer `vds (395)` / `vdp (396)` layouts.
+/// 2. Checks the outer Ed25519 signature over `Sig_structure` with strict
+///    verification using `verifying_key`.
+/// 3. Extracts the nested RFC 9942 COSE Receipt from unprotected header
+///    `receipts (394)` and checks its headers (`alg = -19`, `vds = 1`, `iss`),
+///    detached `null` payload, and RFC 9942 §5.2.1 `vdp (396)` proof triple
+///    `[tree_size, leaf_index, path]`.
+/// 4. Reconstructs the 32-byte Merkle root from `leaf_bytes` when supplied (and
+///    cross-checks `expected_root` if also given) or uses `expected_root`, then
+///    strictly verifies the inner RFC 9942 Ed25519 signature over that root.
 pub fn verify_scitt_receipt(
     receipt_cbor: &[u8],
     verifying_key: &VerifyingKey,
@@ -880,7 +1016,7 @@ pub fn verify_scitt_receipt(
     let root_item = cbor_decode(receipt_cbor)?;
     let CborValue::Tag(tag, inner) = root_item else {
         return Err(ProvenanceError::Verify(
-            "SCITT receipt must be CBOR tag 18 (COSE_Sign1)".into(),
+            "SCITT statement must be CBOR tag 18 (COSE_Sign1)".into(),
         ));
     };
     if tag != CBOR_TAG_COSE_SIGN1 {
@@ -905,18 +1041,21 @@ pub fn verify_scitt_receipt(
     let alg = protected_map
         .map_get_int(COSE_HEADER_ALG)
         .and_then(CborValue::as_i64);
-    if alg != Some(COSE_ALG_EDDSA) {
+    if alg != Some(COSE_ALG_ED25519) {
         return Err(ProvenanceError::Verify(format!(
-            "unsupported COSE alg {alg:?}, expected EdDSA (-8)"
+            "unsupported COSE alg {alg:?}, expected Ed25519 (-19)"
         )));
     }
-    let vds = protected_map
-        .map_get_int(COSE_HEADER_VDS)
-        .and_then(CborValue::as_i64);
-    if vds != Some(VDS_RFC9162_SHA256) {
-        return Err(ProvenanceError::Verify(format!(
-            "unsupported SCITT vds {vds:?}, expected RFC9162_SHA256 (1)"
-        )));
+    if protected_map.map_get_int(COSE_HEADER_VDS).is_some() {
+        return Err(ProvenanceError::Verify(
+            "outer SCITT statement must not carry vds (395); use nested RFC 9942 receipts (394)"
+                .into(),
+        ));
+    }
+    if items[1].map_get_int(COSE_HEADER_VDP).is_some() {
+        return Err(ProvenanceError::Verify(
+            "outer SCITT statement must not carry flat vdp (396); use nested receipts (394)".into(),
+        ));
     }
     let content_type = protected_map
         .map_get_int(COSE_HEADER_CONTENT_TYPE)
@@ -928,17 +1067,25 @@ pub fn verify_scitt_receipt(
         .and_then(CborValue::as_bytes)
         .ok_or_else(|| ProvenanceError::Verify("missing kid header".into()))?
         .to_vec();
-    let origin = protected_map
+    let cwt = protected_map
         .map_get_int(COSE_HEADER_CWT_CLAIMS)
-        .and_then(|cwt| cwt.map_get_int(CWT_CLAIM_ISS))
+        .ok_or_else(|| ProvenanceError::Verify("missing CWT claims (15) header".into()))?;
+    let origin = cwt
+        .map_get_int(CWT_CLAIM_ISS)
         .and_then(CborValue::as_text)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| ProvenanceError::Verify("missing CWT iss (origin) claim".into()))?
         .to_string();
+    let _sub = cwt
+        .map_get_int(CWT_CLAIM_SUB)
+        .and_then(CborValue::as_text)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProvenanceError::Verify("missing CWT sub (subject) claim".into()))?;
 
     if let Some(want) = expected_origin {
         if origin != want {
             return Err(ProvenanceError::Verify(format!(
-                "origin mismatch: receipt has {origin:?}, expected {want:?}"
+                "origin mismatch: statement has {origin:?}, expected {want:?}"
             )));
         }
     }
@@ -946,7 +1093,7 @@ pub fn verify_scitt_receipt(
     let expected_kid = scitt_key_id(&origin, verifying_key);
     if key_id != expected_kid {
         return Err(ProvenanceError::Verify(
-            "receipt kid does not match (origin, verifying_key)".into(),
+            "statement kid does not match (origin, verifying_key)".into(),
         ));
     }
 
@@ -972,7 +1119,7 @@ pub fn verify_scitt_receipt(
         (None, Some(ext)) => ext,
         (None, None) => {
             return Err(ProvenanceError::Verify(
-                "detached COSE receipt requires external payload bytes".into(),
+                "detached COSE statement requires external payload bytes".into(),
             ))
         }
     };
@@ -986,55 +1133,150 @@ pub fn verify_scitt_receipt(
     let signature = Signature::from_bytes(&sig_arr);
     let to_be_signed = cose_sig_structure(protected_bstr, signed_payload)?;
     verifying_key
-        .verify(&to_be_signed, &signature)
-        .map_err(|e| ProvenanceError::Verify(format!("Ed25519 signature invalid: {e}")))?;
+        .verify_strict(&to_be_signed, &signature)
+        .map_err(|e| ProvenanceError::Verify(format!("outer Ed25519 signature invalid: {e}")))?;
 
-    let vdp = items[1]
+    // Extract and verify nested RFC 9942 Receipt from unprotected header 394 (`receipts`).
+    let receipts = items[1]
+        .map_get_int(COSE_HEADER_RECEIPTS)
+        .and_then(CborValue::as_array)
+        .ok_or_else(|| {
+            ProvenanceError::Verify("unprotected header missing SCITT receipts (394)".into())
+        })?;
+    let first_receipt = receipts
+        .first()
+        .and_then(CborValue::as_bytes)
+        .ok_or_else(|| ProvenanceError::Verify("SCITT receipts (394) array is empty".into()))?;
+
+    let inner_root = cbor_decode(first_receipt)?;
+    let CborValue::Tag(inner_tag, inner_body) = inner_root else {
+        return Err(ProvenanceError::Verify(
+            "nested RFC 9942 receipt must be CBOR tag 18 (COSE_Sign1)".into(),
+        ));
+    };
+    if inner_tag != CBOR_TAG_COSE_SIGN1 {
+        return Err(ProvenanceError::Verify(format!(
+            "unexpected nested receipt CBOR tag {inner_tag}, expected {CBOR_TAG_COSE_SIGN1}"
+        )));
+    }
+    let inner_items = inner_body.as_array().ok_or_else(|| {
+        ProvenanceError::Verify("nested RFC 9942 receipt must be 4-element array".into())
+    })?;
+    if inner_items.len() != 4 {
+        return Err(ProvenanceError::Verify(format!(
+            "nested RFC 9942 receipt expects 4 elements, got {}",
+            inner_items.len()
+        )));
+    }
+
+    let inner_protected_bstr = inner_items[0]
+        .as_bytes()
+        .ok_or_else(|| ProvenanceError::Verify("nested receipt protected must be bstr".into()))?;
+    let inner_protected_map = cbor_decode(inner_protected_bstr)?;
+    let inner_alg = inner_protected_map
+        .map_get_int(COSE_HEADER_ALG)
+        .and_then(CborValue::as_i64);
+    if inner_alg != Some(COSE_ALG_ED25519) {
+        return Err(ProvenanceError::Verify(format!(
+            "unsupported nested receipt alg {inner_alg:?}, expected Ed25519 (-19)"
+        )));
+    }
+    let inner_vds = inner_protected_map
+        .map_get_int(COSE_HEADER_VDS)
+        .and_then(CborValue::as_i64);
+    if inner_vds != Some(VDS_RFC9162_SHA256) {
+        return Err(ProvenanceError::Verify(format!(
+            "unsupported nested receipt vds {inner_vds:?}, expected RFC9162_SHA256 (1)"
+        )));
+    }
+    let inner_iss = inner_protected_map
+        .map_get_int(COSE_HEADER_CWT_CLAIMS)
+        .and_then(|c| c.map_get_int(CWT_CLAIM_ISS))
+        .and_then(CborValue::as_text)
+        .ok_or_else(|| {
+            ProvenanceError::Verify("nested RFC 9942 receipt missing CWT iss claim".into())
+        })?;
+    if inner_iss != origin {
+        return Err(ProvenanceError::Verify(format!(
+            "nested receipt issuer {inner_iss:?} does not match statement origin {origin:?}"
+        )));
+    }
+    if let Some(inner_kid) = inner_protected_map.map_get_int(COSE_HEADER_KID) {
+        if inner_kid.as_bytes() != Some(expected_kid.as_slice()) {
+            return Err(ProvenanceError::Verify(
+                "nested receipt kid does not match (origin, verifying_key)".into(),
+            ));
+        }
+    }
+    if inner_items[2] != CborValue::Null {
+        return Err(ProvenanceError::Verify(
+            "nested RFC 9942 receipt must have detached null payload".into(),
+        ));
+    }
+
+    let vdp = inner_items[1]
         .map_get_int(COSE_HEADER_VDP)
-        .ok_or_else(|| ProvenanceError::Verify("unprotected header missing VDP (396)".into()))?;
+        .ok_or_else(|| ProvenanceError::Verify("nested receipt missing VDP (396)".into()))?;
     let proofs = vdp
-        .map_get_int(-1)
+        .map_get_int(VDP_INCLUSION_PROOF)
         .and_then(CborValue::as_array)
         .ok_or_else(|| ProvenanceError::Verify("VDP missing inclusion proof list (-1)".into()))?;
     let first_proof = proofs
         .first()
         .and_then(CborValue::as_bytes)
         .ok_or_else(|| ProvenanceError::Verify("VDP inclusion proof list is empty".into()))?;
-    let inclusion = decode_inclusion_proof_cbor(first_proof)?;
+    let (tree_size, leaf_index, path) = decode_rfc9942_inclusion_proof(first_proof)?;
 
-    if let Some(want_root) = expected_root {
-        if &inclusion.root != want_root {
-            return Err(ProvenanceError::Verify(format!(
-                "Merkle root mismatch: receipt has {}, expected {}",
-                rfc9162::hex(&inclusion.root),
-                rfc9162::hex(want_root)
-            )));
+    let verified_root = match (leaf_bytes, expected_root) {
+        (Some(leaf), maybe_want) => {
+            let leaf_h = rfc9162::leaf_hash(leaf);
+            let computed = compute_merkle_root(&leaf_h, leaf_index, tree_size, &path)?;
+            if let Some(want) = maybe_want {
+                if &computed != want {
+                    return Err(ProvenanceError::Verify(format!(
+                        "Merkle root mismatch: computed {}, expected {}",
+                        rfc9162::hex(&computed),
+                        rfc9162::hex(want)
+                    )));
+                }
+            }
+            computed
         }
-    }
-
-    if let Some(leaf) = leaf_bytes {
-        let leaf_h = rfc9162::leaf_hash(leaf);
-        let root_hex = rfc9162::hex(&inclusion.root);
-        let ok = rfc9162::verify_inclusion(
-            &leaf_h,
-            inclusion.leaf_index as usize,
-            inclusion.tree_size as usize,
-            &inclusion.path,
-            &root_hex,
-        );
-        if !ok {
+        (None, Some(want)) => *want,
+        (None, None) => {
             return Err(ProvenanceError::Verify(
-                "RFC 9162 Merkle inclusion proof failed verification".into(),
+                "detached RFC 9942 receipt requires leaf bytes or expected Merkle root".into(),
             ));
         }
-    }
+    };
+
+    let inner_sig_bytes = inner_items[3]
+        .as_bytes()
+        .ok_or_else(|| ProvenanceError::Verify("nested receipt signature must be bstr".into()))?;
+    let inner_sig_arr: [u8; 64] = inner_sig_bytes
+        .try_into()
+        .map_err(|_| ProvenanceError::Verify("nested Ed25519 signature must be 64 bytes".into()))?;
+    let inner_sig = Signature::from_bytes(&inner_sig_arr);
+    let inner_tbs = cose_sig_structure(inner_protected_bstr, &verified_root)?;
+    verifying_key
+        .verify_strict(&inner_tbs, &inner_sig)
+        .map_err(|e| {
+            ProvenanceError::Verify(format!(
+                "nested RFC 9942 receipt Ed25519 signature invalid: {e}"
+            ))
+        })?;
 
     Ok(VerifiedScittReceipt {
         origin,
         content_type,
         key_id,
         payload: embedded_payload,
-        inclusion,
+        inclusion: MerkleInclusionProof {
+            tree_size,
+            leaf_index,
+            path,
+            root: verified_root,
+        },
     })
 }
 
@@ -1121,16 +1363,16 @@ impl OciReferrerManifest {
             "statement.intoto.jcs.json".into(),
         );
         let mut rcpt_layer =
-            OciDescriptor::from_bytes(MEDIA_TYPE_SCITT_RECEIPT_CBOR, scitt_receipt_cbor);
+            OciDescriptor::from_bytes(MEDIA_TYPE_SCITT_STATEMENT_COSE, scitt_receipt_cbor);
         rcpt_layer.annotations.insert(
             "org.opencontainers.image.title".into(),
-            "receipt.scitt.cbor".into(),
+            "statement.scitt.cose".into(),
         );
 
         Self {
             schema_version: 2,
             media_type: OCI_IMAGE_MANIFEST_V1.to_string(),
-            artifact_type: MEDIA_TYPE_SCITT_RECEIPT_CBOR.to_string(),
+            artifact_type: MEDIA_TYPE_SCITT_STATEMENT_COSE.to_string(),
             config: OciDescriptor::empty_config(),
             layers: vec![stmt_layer, rcpt_layer],
             subject,
@@ -1491,5 +1733,307 @@ mod tests {
         .unwrap();
         assert_eq!(verified_admit.payload, None);
         assert_eq!(verified_admit.inclusion.leaf_index, admit_idx);
+        assert_eq!(verified_admit.inclusion.root, reader.root());
+
+        // Inspect wire CBOR against RFC 9864, RFC 9942, and RFC 9943.
+        let CborValue::Tag(CBOR_TAG_COSE_SIGN1, outer_body) = cbor_decode(&receipt_cbor).unwrap()
+        else {
+            panic!("expected tagged outer COSE_Sign1");
+        };
+        let outer_fields = outer_body.as_array().unwrap();
+        let outer_prot = cbor_decode(outer_fields[0].as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            outer_prot
+                .map_get_int(COSE_HEADER_ALG)
+                .and_then(CborValue::as_i64),
+            Some(COSE_ALG_ED25519)
+        );
+        assert!(outer_prot.map_get_int(COSE_HEADER_VDS).is_none());
+        let outer_cwt = outer_prot.map_get_int(COSE_HEADER_CWT_CLAIMS).unwrap();
+        assert_eq!(
+            outer_cwt
+                .map_get_int(CWT_CLAIM_ISS)
+                .and_then(CborValue::as_text),
+            Some(origin)
+        );
+        assert_eq!(
+            outer_cwt
+                .map_get_int(CWT_CLAIM_SUB)
+                .and_then(CborValue::as_text),
+            Some(format!("{origin}#{stmt_idx}").as_str())
+        );
+        assert!(outer_fields[1].map_get_int(COSE_HEADER_VDP).is_none());
+        let nested_receipts = outer_fields[1]
+            .map_get_int(COSE_HEADER_RECEIPTS)
+            .and_then(CborValue::as_array)
+            .unwrap();
+        assert_eq!(nested_receipts.len(), 1);
+        let nested_bytes = nested_receipts[0].as_bytes().unwrap();
+
+        // The nested RFC 9942 receipt must match receipt::Inclusion byte-for-byte.
+        let checkpoint = rfc9162_tiles::Checkpoint::new(origin, reader.size(), reader.root());
+        let standalone = receipt::Inclusion {
+            checkpoint: &checkpoint,
+            index: stmt_idx,
+            entry: stmt_jcs.as_bytes(),
+            path: &inclusion.path,
+        };
+        assert_eq!(nested_bytes, standalone.issue(&sk).unwrap().as_slice());
+        standalone.verify(nested_bytes, &vk).unwrap();
+
+        // Detached RFC 9942 receipt verification requires leaf_bytes or expected_root.
+        assert!(verify_scitt_receipt(&receipt_cbor, &vk, Some(origin), None, None, None).is_err());
+
+        // Root-only verification succeeds with real root and fails on wrong root.
+        let by_root = verify_scitt_receipt(
+            &receipt_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&reader.root()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_root.inclusion.root, reader.root());
+        let wrong_root = [0xffu8; 32];
+        assert!(verify_scitt_receipt(
+            &receipt_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&wrong_root),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn scitt_rejects_deprecated_alg_flat_vdp_empty_receipts_and_tampered_inner_receipt() {
+        let sk = test_signing_key();
+        let vk = sk.verifying_key();
+        let origin = "example.org/strict-log";
+        let payload = b"canonical-statement";
+        let sibling = rfc9162::leaf_hash(b"other-leaf");
+        let root = rfc9162::node_hash(&rfc9162::leaf_hash(payload), &sibling);
+        let inclusion = MerkleInclusionProof {
+            tree_size: 2,
+            leaf_index: 0,
+            path: vec![sibling],
+            root,
+        };
+        let kid = scitt_key_id(origin, &vk);
+
+        // 1. Reject deprecated alg = -8 on outer statement (even with valid signature).
+        let legacy_protected = cbor_encode_deterministic(&CborValue::Map(vec![
+            (
+                CborValue::int(COSE_HEADER_ALG),
+                CborValue::int(COSE_ALG_EDDSA),
+            ),
+            (
+                CborValue::int(COSE_HEADER_CONTENT_TYPE),
+                CborValue::Text(MEDIA_TYPE_INTOTO_JSON.into()),
+            ),
+            (
+                CborValue::int(COSE_HEADER_KID),
+                CborValue::Bytes(kid.to_vec()),
+            ),
+            (
+                CborValue::int(COSE_HEADER_CWT_CLAIMS),
+                CborValue::Map(vec![
+                    (
+                        CborValue::int(CWT_CLAIM_ISS),
+                        CborValue::Text(origin.into()),
+                    ),
+                    (
+                        CborValue::int(CWT_CLAIM_SUB),
+                        CborValue::Text(format!("{origin}#0")),
+                    ),
+                ]),
+            ),
+            (
+                CborValue::int(COSE_HEADER_VDS),
+                CborValue::int(VDS_RFC9162_SHA256),
+            ),
+        ]))
+        .unwrap();
+        let legacy_sig = sk.sign(&cose_sig_structure(&legacy_protected, payload).unwrap());
+        let legacy_cbor = cbor_encode_deterministic(&CborValue::Tag(
+            CBOR_TAG_COSE_SIGN1,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(legacy_protected),
+                CborValue::Map(vec![(
+                    CborValue::int(COSE_HEADER_VDP),
+                    CborValue::Map(vec![(
+                        CborValue::int(VDP_INCLUSION_PROOF),
+                        CborValue::Array(vec![CborValue::Bytes(
+                            encode_rfc9942_inclusion_proof(2, 0, &[sibling]).unwrap(),
+                        )]),
+                    )]),
+                )]),
+                CborValue::Bytes(payload.to_vec()),
+                CborValue::Bytes(legacy_sig.to_bytes().to_vec()),
+            ])),
+        ))
+        .unwrap();
+        assert!(verify_scitt_receipt(
+            &legacy_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&root),
+            Some(payload),
+        )
+        .is_err());
+
+        // 2. Reject outer statement with alg = -19 but flat outer vdp (396) instead of receipts (394).
+        let valid_outer_prot = cbor_encode_deterministic(&CborValue::Map(vec![
+            (
+                CborValue::int(COSE_HEADER_ALG),
+                CborValue::int(COSE_ALG_ED25519),
+            ),
+            (
+                CborValue::int(COSE_HEADER_CONTENT_TYPE),
+                CborValue::Text(MEDIA_TYPE_INTOTO_JSON.into()),
+            ),
+            (
+                CborValue::int(COSE_HEADER_KID),
+                CborValue::Bytes(kid.to_vec()),
+            ),
+            (
+                CborValue::int(COSE_HEADER_CWT_CLAIMS),
+                CborValue::Map(vec![
+                    (
+                        CborValue::int(CWT_CLAIM_ISS),
+                        CborValue::Text(origin.into()),
+                    ),
+                    (
+                        CborValue::int(CWT_CLAIM_SUB),
+                        CborValue::Text(format!("{origin}#0")),
+                    ),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let outer_sig = sk.sign(&cose_sig_structure(&valid_outer_prot, payload).unwrap());
+        let flat_vdp_cbor = cbor_encode_deterministic(&CborValue::Tag(
+            CBOR_TAG_COSE_SIGN1,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(valid_outer_prot.clone()),
+                CborValue::Map(vec![(
+                    CborValue::int(COSE_HEADER_VDP),
+                    CborValue::Map(vec![(
+                        CborValue::int(VDP_INCLUSION_PROOF),
+                        CborValue::Array(vec![CborValue::Bytes(
+                            encode_rfc9942_inclusion_proof(2, 0, &[sibling]).unwrap(),
+                        )]),
+                    )]),
+                )]),
+                CborValue::Bytes(payload.to_vec()),
+                CborValue::Bytes(outer_sig.to_bytes().to_vec()),
+            ])),
+        ))
+        .unwrap();
+        assert!(verify_scitt_receipt(
+            &flat_vdp_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&root),
+            Some(payload),
+        )
+        .is_err());
+
+        // 3. Reject empty receipts (394) array.
+        let empty_receipts_cbor = cbor_encode_deterministic(&CborValue::Tag(
+            CBOR_TAG_COSE_SIGN1,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(valid_outer_prot.clone()),
+                CborValue::Map(vec![(
+                    CborValue::int(COSE_HEADER_RECEIPTS),
+                    CborValue::Array(Vec::new()),
+                )]),
+                CborValue::Bytes(payload.to_vec()),
+                CborValue::Bytes(outer_sig.to_bytes().to_vec()),
+            ])),
+        ))
+        .unwrap();
+        assert!(verify_scitt_receipt(
+            &empty_receipts_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&root),
+            Some(payload),
+        )
+        .is_err());
+
+        // 4. Tampering with the inner RFC 9942 receipt signature must fail verification.
+        let good = issue_scitt_receipt(
+            &sk,
+            origin,
+            MEDIA_TYPE_INTOTO_JSON,
+            payload,
+            true,
+            &inclusion,
+        )
+        .unwrap();
+        let CborValue::Tag(18, outer) = cbor_decode(&good).unwrap() else {
+            panic!("expected outer tag 18");
+        };
+        let mut outer_arr = outer.as_array().unwrap().to_vec();
+        let mut inner_bytes = outer_arr[1]
+            .map_get_int(COSE_HEADER_RECEIPTS)
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_bytes()
+            .unwrap()
+            .to_vec();
+        *inner_bytes.last_mut().unwrap() ^= 0x01;
+        outer_arr[1] = CborValue::Map(vec![(
+            CborValue::int(COSE_HEADER_RECEIPTS),
+            CborValue::Array(vec![CborValue::Bytes(inner_bytes)]),
+        )]);
+        let tampered_inner =
+            cbor_encode_deterministic(&CborValue::Tag(18, Box::new(CborValue::Array(outer_arr))))
+                .unwrap();
+        assert!(verify_scitt_receipt(
+            &tampered_inner,
+            &vk,
+            Some(origin),
+            None,
+            Some(&root),
+            Some(payload),
+        )
+        .is_err());
+
+        // 5. Single-entry tree (size=1, index=0, path=[]) round-trips cleanly.
+        let single_root = rfc9162::leaf_hash(payload);
+        let single_inc = MerkleInclusionProof {
+            tree_size: 1,
+            leaf_index: 0,
+            path: Vec::new(),
+            root: single_root,
+        };
+        let single_cbor = issue_scitt_receipt(
+            &sk,
+            origin,
+            MEDIA_TYPE_INTOTO_JSON,
+            payload,
+            true,
+            &single_inc,
+        )
+        .unwrap();
+        let single_v = verify_scitt_receipt(
+            &single_cbor,
+            &vk,
+            Some(origin),
+            None,
+            Some(&single_root),
+            Some(payload),
+        )
+        .unwrap();
+        assert_eq!(single_v.inclusion.tree_size, 1);
+        assert!(single_v.inclusion.path.is_empty());
     }
 }

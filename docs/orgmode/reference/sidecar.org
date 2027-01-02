@@ -103,10 +103,16 @@ the receipt. Choose a public log name before sharing it. The
 proof JSON also discloses the path, entry metadata, checkpoint
 and any recorded blob digest. Review both files before transfer.
 
-=verify-scitt= reads the sidecar's signed statement envelope inside
-a JSON bundle or as CBOR. It checks the signature and issuer. The
-outer JSON fields are for transport. Only the signed payload supplies
-the claims. For a detached statement, pass its bytes as =--payload-file=.
+=verify-scitt= reads an [[https://www.rfc-editor.org/rfc/rfc9943.html][RFC 9943]] SCITT Transparent Statement inside
+a JSON bundle or as raw CBOR. It checks the outer Ed25519 signature
+(RFC 9864, =alg = -19=, =CWT_Claims= with =iss= and =sub=) and the
+nested [[https://www.rfc-editor.org/rfc/rfc9942.html#section-5.2.1][RFC 9942]] inclusion receipt inside header =394= (=receipts=,
+with =alg = -19=, =vds = 1=, =vdp = 396=, and a detached root
+signature). For a JSON bundle, =rootHex= supplies the candidate root
+authenticated against the nested receipt signature (or pass =--root=
+or =--leaf-file= for raw CBOR). Only the signed payload supplies the
+statement claims. For a detached statement, pass its bytes as
+=--payload-file=.
 
 - =--artifact= checks a signed in-toto subject. For a cache admission,
   the digest and size must also match its predicate.

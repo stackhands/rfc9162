@@ -10,12 +10,10 @@ use rfc9162_tiles::Checkpoint;
 
 use super::{
     cbor_decode, cbor_encode_deterministic as encode, cose_sig_structure, CborValue as Cbor,
-    ProvenanceError as Error, CBOR_TAG_COSE_SIGN1, COSE_HEADER_ALG, COSE_HEADER_CWT_CLAIMS,
-    COSE_HEADER_VDP, COSE_HEADER_VDS, CWT_CLAIM_ISS, VDS_RFC9162_SHA256,
+    ProvenanceError as Error, CBOR_TAG_COSE_SIGN1, COSE_ALG_ED25519, COSE_HEADER_ALG,
+    COSE_HEADER_CWT_CLAIMS, COSE_HEADER_VDP, COSE_HEADER_VDS, CWT_CLAIM_ISS, VDP_INCLUSION_PROOF,
+    VDS_RFC9162_SHA256,
 };
-
-const ED25519: i64 = -19;
-const INCLUSION: i64 = -1;
 
 /// One sidecar entry at a checkpoint authenticated by the caller.
 pub struct Inclusion<'a> {
@@ -54,7 +52,7 @@ impl Inclusion<'_> {
             Cbor::Text(head.origin.clone()),
         )]);
         let protected = encode(&Cbor::Map(vec![
-            (Cbor::int(COSE_HEADER_ALG), Cbor::int(ED25519)),
+            (Cbor::int(COSE_HEADER_ALG), Cbor::int(COSE_ALG_ED25519)),
             (Cbor::int(COSE_HEADER_CWT_CLAIMS), issuer),
             (Cbor::int(COSE_HEADER_VDS), Cbor::int(VDS_RFC9162_SHA256)),
         ]))?;
@@ -68,7 +66,7 @@ impl Inclusion<'_> {
             Cbor::Array(hashes.collect()),
         ]))?;
         let proofs = Cbor::Map(vec![(
-            Cbor::int(INCLUSION),
+            Cbor::int(VDP_INCLUSION_PROOF),
             Cbor::Array(vec![Cbor::Bytes(proof)]),
         )]);
         Ok((
