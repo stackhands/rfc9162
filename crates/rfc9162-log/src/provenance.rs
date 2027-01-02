@@ -26,9 +26,7 @@ pub mod receipt;
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{
-    Signature, Signer as DalekSigner, SigningKey, Verifier as DalekVerifier, VerifyingKey,
-};
+use ed25519_dalek::{Signature, Signer as DalekSigner, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
